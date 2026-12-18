@@ -63,7 +63,7 @@ def file_lock(path: Path, *, timeout_sec: float = 5.0) -> Iterator[None]:
         while not _try_lock(handle):
             if time.monotonic() >= deadline:
                 raise FileLockTimeout(f"timed out waiting for lock {path}")
-            time.sleep(0.05)
+            time.sleep(0.005)
         try:
             yield
         finally:
@@ -78,7 +78,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8", newline="\n")
         os.replace(tmp, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -87,7 +87,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(redact(payload), ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(path, json.dumps(redact(payload), ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 def read_json(path: Path, default: Any) -> Any:

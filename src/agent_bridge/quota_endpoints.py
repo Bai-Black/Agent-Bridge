@@ -203,6 +203,30 @@ def _claude(cfg: AgentConfig, env: Mapping[str, str]) -> str | None:
     return None
 
 
+def account_stamp(cfg: AgentConfig, env: Mapping[str, str]) -> list[tuple[int, int, int]] | None:
+    """Private filesystem generation only. Do not open credential files."""
+    paths: list[Path] = []
+    if cfg.protocol == "codex":
+        paths = [default_codex_home(env) / "auth.json"]
+    elif cfg.name == "kimi":
+        home = kimi_home(Path(env["KIMI_CODE_HOME"]) if env.get("KIMI_CODE_HOME") else None)
+        paths = [home / "credentials" / "kimi-code.json"]
+    elif cfg.name == "grok":
+        paths = [grok_home(Path(env["GROK_HOME"]) if env.get("GROK_HOME") else None) / "auth.json"]
+    elif cfg.name == "claude":
+        paths = [claude_config_home(env) / name for name in (".credentials.json", "credentials.json")]
+    stamps = []
+    for path in paths:
+        try:
+            st = path.stat()
+            stamps.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except FileNotFoundError:
+            stamps.append((0, 0, 0))
+        except OSError:
+            return None
+    return stamps
+
+
 def quota_block_reason(cfg: AgentConfig, env: Mapping[str, str]) -> str | None:
     """Return a safe reason without URLs/secrets; unverified config fails closed."""
     product = "codex" if cfg.protocol == "codex" else cfg.name

@@ -23,11 +23,16 @@ ROUTES = {
     'deny_approval': ('POST', '/v1/approvals/{approval_id}/deny', 'approval_id'),
     'set_remote_public_url': ('PUT', '/v1/remote/public-url', None),
     'get_remote_status': ('GET', '/v1/remote', None),
+    'invalidate_quota': ('POST', '/v1/quota/invalidate', None),
     'list_agents': ('GET', '/v1/agents', None),
     'set_preferences': ('PUT', '/v1/preferences', None),
     'dispatch_task': ('POST', '/v1/tasks', None),
+    'lookup_request': ('GET', '/v1/requests/{request_id}', 'request_id'),
     'check_task': ('GET', '/v1/tasks/{task_id}', 'task_id'),
+    'wait_any': ('POST', '/v1/wait-any', None),
     'wait_task': ('GET', '/v1/tasks/{task_id}/wait', 'task_id'),
+    'get_changes': ('GET', '/v1/tasks/{task_id}/changes', 'task_id'),
+    'get_review': ('GET', '/v1/tasks/{task_id}/review', 'task_id'),
     'get_result': ('GET', '/v1/tasks/{task_id}/result', 'task_id'),
     'cancel_task': ('POST', '/v1/tasks/{task_id}/cancel', 'task_id'),
     'list_sessions': ('GET', '/v1/sessions', None),
@@ -42,6 +47,17 @@ class HubClient:
         self.url = url.rstrip('/')
         self.token = remember(token)
         self.host_manual_mode = False
+        self.protocol = 2
+        self._pool: httpx2.AsyncClient | None = None
+
+    async def open_pool(self) -> None:
+        if self._pool is None:
+            self._pool = httpx2.AsyncClient(trust_env=False, timeout=None)
+
+    async def aclose(self) -> None:
+        if self._pool is not None:
+            await self._pool.aclose()
+            self._pool = None
 
     async def call(self, tool: str, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -61,16 +77,42 @@ class HubClient:
             dispatched = await self.call('dispatch_task', **kwargs)
             if not dispatched['ok']:
                 return dispatched
-            return await wait_for_result(self, dispatched['task_id'], timeout)
+            return await wait_for_result(self, dispatched['task_id'], timeout, view=kwargs.get('response_view', 'standard'))
+        if self.protocol < 2:
+            if tool == "dispatch_task":
+                for field, default in (("callback_view", None), ("require_resume", False), ("result_schema", None),
+                                       ("context_refs", None), ("review_scope", "")):
+                    if kwargs.pop(field, default) != default:
+                        raise ValueError(f"Hub upgrade required for {field}")
+                kwargs.pop("response_view", None)
+            if tool == "list_agents" and (kwargs.pop("probe", "full") != "full"
+                                          or kwargs.get("quota") or kwargs.get("agent")):
+                raise ValueError("Hub upgrade required for scoped probes")
+            if tool in {"check_task", "wait_task", "get_result", "list_sessions"}:
+                kwargs.pop("view", None)
+                for field, default in (("include_metadata", True), ("include_files", None), ("max_bytes", None)):
+                    if kwargs.pop(field, default) != default:
+                        raise ValueError(f"Hub upgrade required for {field}")
         method, path, key = ROUTES[tool]
+        if method == 'GET':
+            kwargs = {k: v for k, v in kwargs.items() if v is not None}
         if key:
             path = path.format(**{key: kwargs.pop(key)})
         headers = {'Authorization': f'Bearer {self.token}'}
-        async with httpx2.AsyncClient(trust_env=False, timeout=None) as client:
+        pool = self._pool
+        client = pool or httpx2.AsyncClient(trust_env=False, timeout=None)
+        try:
             options: dict[str, Any] = {'params': kwargs} if method == 'GET' else {'json': kwargs}
-            response = await client.request(method, self.url + path, headers=headers,
-                                            **options)
+            try:
+                response = await client.request(method, self.url + path, headers=headers, **options)
+            except (httpx2.ConnectError, httpx2.RemoteProtocolError):
+                if method != "GET" or tool not in {"get_result", "check_task", "get_changes", "lookup_request"}:
+                    raise
+                response = await client.request(method, self.url + path, headers=headers, **options)
             result: dict[str, Any] = response.json()
+        finally:
+            if pool is None:
+                await client.aclose()
         if tool == 'list_agents':
             result.update(backend='hub', hub_url=self.url)
         if self.host_manual_mode and 'coordinator' in result:
@@ -86,16 +128,28 @@ class HubClient:
         return forward
 
 
+def backend_mode() -> str:
+    mode = os.environ.get("AGENT_BRIDGE_BACKEND", "auto").lower()
+    if mode not in {"auto", "local", "require-hub"}:
+        raise ValueError("AGENT_BRIDGE_BACKEND must be auto, local or require-hub")
+    return mode
+
+
 async def discover(home: Path | None = None) -> HubClient | None:
+    client, _ = await diagnose(home)
+    return client
+
+
+async def diagnose(home: Path | None = None) -> tuple[HubClient | None, str]:
     if os.environ.get('AGENT_BRIDGE_HUB', '').lower() == 'off':
-        return None
+        return None, "disabled"
     url = os.environ.get('AGENT_BRIDGE_HUB_URL')
     token = os.environ.get('AGENT_BRIDGE_HUB_TOKEN', '')
     try:
         if not url:
             info = json.loads(((home or bridge_home()) / 'hub.json').read_text())
             if not psutil.pid_exists(int(info['pid'])):
-                return None
+                return None, "stale_record"
             url = info['url']
         parsed = urlsplit(str(url))
         loopback = parsed.hostname == 'localhost'
@@ -103,13 +157,23 @@ async def discover(home: Path | None = None) -> HubClient | None:
             loopback = loopback or ipaddress.ip_address(parsed.hostname or '').is_loopback
         if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
                 or parsed.scheme not in {'http', 'https'} or (parsed.scheme == 'http' and not loopback)):
-            return None
+            return None, "invalid_url"
         _ = parsed.port
         token = token or get(hub_key(home or bridge_home())) or ''
         async with httpx2.AsyncClient(trust_env=False, timeout=2) as client:
             response = await client.get(str(url).rstrip('/') + '/v1/health', headers={'Authorization': f'Bearer {token}'})
+            if response.status_code in {401, 403}:
+                return None, "auth_failed"
             if response.status_code != 200 or not response.json().get('ok'):
-                return None
-        return HubClient(str(url), token)
-    except (OSError, ValueError, KeyError, httpx2.HTTPError):
-        return None
+                return None, "unhealthy"
+        hub = HubClient(str(url), token)
+        hub.protocol = int(response.headers.get("X-Agent-Bridge-Protocol", "1"))
+        return hub, "connected"
+    except FileNotFoundError:
+        return None, "not_started"
+    except httpx2.TimeoutException:
+        return None, "timeout"
+    except (httpx2.HTTPError, OSError):
+        return None, "unreachable"
+    except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+        return None, "invalid_record"

@@ -61,8 +61,9 @@ def create_app(registry: Registry | None = None, *, url: str = 'http://127.0.0.1
             result = await super().dispatch_task(*args, **kwargs)
             if result['ok']:
                 sid = result['session_id']
-                self.registry.sessions[sid].call_depth = max(self.registry.sessions[sid].call_depth, call_depth.get())
-                self.registry.save()
+                if self.registry.sessions[sid].call_depth < call_depth.get():
+                    self.registry.sessions[sid].call_depth = call_depth.get()
+                    self.registry.save()
             return result
 
     service = HubService(registry)
@@ -103,10 +104,10 @@ def create_app(registry: Registry | None = None, *, url: str = 'http://127.0.0.1
             if not owner and caller is None:
                 return JSONResponse(_error(PermissionError('invalid bearer token')), status_code=401)
             if caller is not None and tool not in {'health', 'list_agents', 'dispatch_task', 'invoke',
-                    'check_task', 'wait_task', 'get_result', 'get_transcript', 'cancel_task'}:
+                    'check_task', 'wait_any', 'wait_task', 'get_changes', 'get_review', 'get_result', 'get_transcript', 'cancel_task'}:
                 return JSONResponse(_error(PermissionError('worker token cannot access this tool')), status_code=403)
             if tool == 'health':
-                return JSONResponse({'ok': True})
+                return JSONResponse({'ok': True}, headers={'X-Agent-Bridge-Protocol': '2'})
             try:
                 if tool == 'create_ui_login':
                     return JSONResponse(dashboard.issue(request))
@@ -121,9 +122,15 @@ def create_app(registry: Registry | None = None, *, url: str = 'http://127.0.0.1
                 if 'callback_secret' in args:
                     raise ValueError('raw callback_secret is not accepted; use callback_secret_name from the keyring')
                 if caller is not None:
+                    if tool == 'wait_any':
+                        ids = args.get('task_ids')
+                        if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+                                or not all(isinstance(t, str) and t in registry.tasks
+                                           and registry.tasks[t].caller_session_id == caller for t in ids)):
+                            return JSONResponse(_error(PermissionError('missing or unowned tasks')), status_code=403)
                     if args.get('callback_secret_name') is not None:
                         return JSONResponse(_error(PermissionError('callback_secret_name is admin-only')), status_code=403)
-                    if tool in {'check_task', 'wait_task', 'get_result', 'cancel_task'}:
+                    if tool in {'check_task', 'wait_task', 'get_changes', 'get_review', 'get_result', 'cancel_task'}:
                         task = registry.tasks.get(args.get('task_id', ''))
                         if task is None or task.caller_session_id != caller:
                             return JSONResponse(_error(PermissionError('task is not owned by caller')), status_code=403)
@@ -134,15 +141,16 @@ def create_app(registry: Registry | None = None, *, url: str = 'http://127.0.0.1
                             return JSONResponse(_error(PermissionError('session is not owned by caller')), status_code=403)
                         if tool == 'get_transcript' and sid == caller:
                             return JSONResponse(_error(PermissionError('session is not owned by caller')), status_code=403)
-                for key in ('cursor', 'max_chars', 'offset', 'limit'):
+                for key in ('cursor', 'max_chars', 'max_bytes', 'offset', 'limit'):
                     if key in args:
                         args[key] = int(args[key])
                 if 'timeout_sec' in args:
                     args['timeout_sec'] = float(args['timeout_sec'])
-                if 'active_only' in args:
-                    if args['active_only'] not in ('true', 'false'):
-                        raise ValueError('active_only must be true or false')
-                    args['active_only'] = args['active_only'] == 'true'
+                for key in ('active_only', 'include_metadata', 'include_files', 'markdown'):
+                    if key in args:
+                        if args[key] not in ('true', 'false'):
+                            raise ValueError(f'{key} must be true or false')
+                        args[key] = args[key] == 'true'
                 depth = 0
                 if caller and tool in ('dispatch_task', 'invoke'):
                     if caller not in registry.sessions:
@@ -182,7 +190,7 @@ def create_app(registry: Registry | None = None, *, url: str = 'http://127.0.0.1
                             return JSONResponse(dispatched, status_code=400)
 
                         async def stream():
-                            waiting = asyncio.create_task(wait_for_result(service, dispatched['task_id'], timeout))
+                            waiting = asyncio.create_task(wait_for_result(service, dispatched['task_id'], timeout, view=args.get('response_view', 'standard')))
                             try:
                                 while not waiting.done():
                                     yield b' '

@@ -31,7 +31,7 @@ Homepage = "https://github.com/Fei-Craft/Agent-Bridge"
 Repository = "https://github.com/Fei-Craft/Agent-Bridge"
 
 [project.scripts]
-agent-bridge = "agent_bridge.server:main"
+agent-bridge = "agent_bridge.cli:main"
 
 [build-system]
 requires = ["hatchling"]

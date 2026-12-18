@@ -54,14 +54,24 @@ _PATH_KEYS = (
 )
 
 
+class Snapshot(dict[str, tuple[int, int]]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.issues: dict[str, int] = {}
+
+    def skip(self, reason: str) -> None:
+        self.issues[reason] = self.issues.get(reason, 0) + 1
+
+
 def snapshot_workspace(cwd: str | Path) -> dict[str, tuple[int, int]]:
     """Map posix-relative paths to (mtime_ns, size). Skip SKIP_DIR_NAMES at
     any depth. Symlink files are not followed and are omitted.
     """
     root = Path(cwd)
+    found = Snapshot()
     if not root.is_dir():
-        return {}
-    found: dict[str, tuple[int, int]] = {}
+        found.skip("missing_root")
+        return found
     stack = [str(root)]
     prefix_len = _root_prefix_len(str(root))
     while stack:
@@ -87,21 +97,30 @@ def snapshot_workspace(cwd: str | Path) -> dict[str, tuple[int, int]]:
                                     entry.name,
                                 )
                                 is_junction = os.path.realpath(entry.path) != expected
-                            if entry.name not in SKIP_DIR_NAMES and not is_junction:
+                            if is_junction:
+                                found.skip("junction")
+                            elif entry.name in SKIP_DIR_NAMES:
+                                found.skip("excluded")
+                            else:
                                 stack.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
                             st = entry.stat(follow_symlinks=False)
                             rel = entry.path[prefix_len:].replace(os.sep, "/")
                             found[rel] = (st.st_mtime_ns, st.st_size)
+                        elif entry.is_symlink():
+                            found.skip("symlink")
                     except OSError:
-                        continue
+                        found.skip("stat_error")
         except OSError:
-            continue
+            found.skip("scan_error")
     return found
 
 
 def changed_since(cwd: str | Path, before: dict[str, tuple[int, int]]) -> list[str]:
-    after = snapshot_workspace(cwd)
+    return _diff(before, snapshot_workspace(cwd))
+
+
+def _diff(before: dict[str, tuple[int, int]], after: dict[str, tuple[int, int]]) -> list[str]:
     changed = set()
     for rel, meta in after.items():
         if before.get(rel) != meta:
@@ -148,11 +167,17 @@ def merge_files_changed(
     cwd: str | Path,
     reported: list[str],
     before: dict[str, tuple[int, int]],
+    *, evidence: dict | None = None,
 ) -> tuple[list[str], list[str]]:
     """(inside-cwd rel paths, outside-cwd abs paths)."""
     inside, outside = classify_changed_paths(cwd, reported)
-    disk = changed_since(cwd, before)
-    merged = inside + [rel for rel in disk if rel not in set(inside)]
+    after = snapshot_workspace(cwd)
+    disk = _diff(before, after)
+    seen = set(inside)
+    if evidence is not None:
+        evidence.update(worker_reported=seen, workspace_observed=set(disk),
+                        before=getattr(before, "issues", {}), after=getattr(after, "issues", {}))
+    merged = inside + [rel for rel in disk if rel not in seen]
     return merged, outside
 
 

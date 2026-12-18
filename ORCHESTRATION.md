@@ -77,6 +77,6 @@ Do not drive worker GUIs or CLIs. Session resume is Bridge's job.
 
 ACP `failure` supplements string `error` (fields: SETUP.md). Missing evidence or `failure.prompt_may_have_been_sent=true` forbids blind replay; false does not prove retry safety. Bridge never auto-retries prompts.
 
-For deduplication, send UUID `request_id` on the first dispatch; reuse its ID and exact arguments, including omitted `session_id`, on retry. Adding an ID only on retry cannot deduplicate earlier calls. Identical calls reuse the task (`reused=true`); changed arguments fail. Normal validation applies. Bindings last only in this instance until task pruning or restart; worker effects are not exactly-once.
+For deduplication, send UUID `request_id` on the first dispatch; reuse its ID and exact arguments, including omitted `session_id`, on retry. Adding an ID only on retry cannot deduplicate earlier calls. Identical calls reuse the task (`reused=true`); changed arguments fail. Normal validation applies. Persisted bindings survive restart in the same data directory while retained. Check `lookup_request` before retrying. Other live instances, failed persistence or pruning prevent reliable reuse. Worker effects are not exactly-once.
 
 `check_task` / `get_result` on a task owned by another Bridge instance answer from `state.json` — with `from_state: true` and `silent_for_sec: null` — but `wait_task` / `cancel_task` still require the owning instance.

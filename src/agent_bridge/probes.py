@@ -57,6 +57,9 @@ async def _version_string(executable: str) -> str:
             continue
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=6)
+        except asyncio.CancelledError:
+            await reap_subprocess(proc)
+            raise
         except TimeoutError:
             await reap_subprocess(proc)
             continue
@@ -86,6 +89,10 @@ async def _devin_auth(executable: str, env: dict[str, str]) -> str:
         out, _err = await asyncio.wait_for(proc.communicate(), timeout=10)
     except OSError:
         return "unknown"
+    except asyncio.CancelledError:
+        if "proc" in locals():
+            await reap_subprocess(proc)
+        raise
     except TimeoutError:
         await reap_subprocess(proc)
         return "unknown"
@@ -117,7 +124,16 @@ def _kimi_auth(env: dict[str, str]) -> str:
     return "missing (run `kimi login`)"
 
 
-async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None) -> dict:
+def fast_probe(cfg: AgentConfig) -> dict:
+    candidates = [cfg.command, *cfg.fallback_commands]
+    available = cfg.protocol == "fake" or any(cmd and shutil.which(cmd[0]) for cmd in candidates)
+    return dict(agent=cfg.name, protocol=cfg.protocol,
+                available=None if cfg.protocol == "cloud" else available,
+                verified=False, version=None, detail="command only, authentication unverified",
+                capabilities=dict(cloud=cfg.protocol == "cloud", revivable=cfg.revivable))
+
+
+async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None, *, resolved_env: dict[str, str] | None = None) -> dict:
     if cfg.protocol == 'cloud':
         cloud = cfg.cloud
         assert cloud is not None
@@ -130,7 +146,7 @@ async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None) -> 
                 'detail': 'missing ' + ', '.join(missing) if missing else f'cloud {cloud.provider}; credentials present (not verified)'}
     if cfg.protocol == "fake":
         return {"agent": cfg.name, "available": True, "version": "fake", "detail": "in-process fake adapter"}
-    resolved = build_worker_env(
+    resolved = resolved_env.copy() if resolved_env is not None else build_worker_env(
         cfg.env,
         config=env_config,
         log_fill=False,

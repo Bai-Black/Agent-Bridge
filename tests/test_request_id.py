@@ -103,6 +103,8 @@ async def test_request_id_survives_restart(bridge_home, tmp_path):
     registry2 = Registry.create(bridge_home)
     await registry2.start()
     try:
+        receipt = await registry2.lookup_request(request_id)
+        assert receipt["task_id"] == first["task_id"] and receipt["persisted"]
         retry = await registry2.dispatch_task(**args)
         assert retry == {**first, "reused": True}
         with pytest.raises(ValueError, match="different dispatch request"):

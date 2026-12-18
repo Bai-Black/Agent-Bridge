@@ -39,6 +39,11 @@ def test_wheel_ships_coordinator_defaults(tmp_path: Path):
         names = [name for name in archive.namelist() if name.endswith("agent_bridge/agents.toml")]
         assert names == ["agent_bridge/agents.toml"]
         text = archive.read(names[0]).decode("utf-8")
+        for module in ("reader", "events", "observe", "export", "review", "changes"):
+            assert f"agent_bridge/{module}.py" in archive.namelist()
+        skill = archive.read("agent_bridge/share/skills/agent-bridge/SKILL.md").decode("utf-8")
+        assert skill == (ROOT / "skills/agent-bridge/SKILL.md").read_bytes().decode("utf-8")
+        assert "lookup_request" in skill and "callback_secret_name" in skill
     assert "[coordinator]" in text
     assert 'mode = "auto"' in text
     assert "instructions" in text

@@ -165,6 +165,7 @@ class AgentConfig(BaseModel):
     cwd: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     session_meta: dict[str, Any] = Field(default_factory=dict)
+    generated_dirs: list[str] = Field(default_factory=lambda: ["run", "artifacts"])
     revivable: bool = False
     idle_unload_sec: int = 0
     stall_timeout_sec: int = Field(default=1800, ge=0)

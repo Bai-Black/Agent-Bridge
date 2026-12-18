@@ -75,6 +75,15 @@ class Deliveries:
         self.worker_context: dict[str, str] = {}
         self._runner: asyncio.Task | None = None
         self._callbacks: dict[str, asyncio.Task] = {}
+        self._wake = asyncio.Event()
+        self._pending: set[str] = set()
+
+    def enqueue(self, task: Task) -> None:
+        if pending(task):
+            self._pending.add(task.task_id)
+        # A caller finishing also unblocks ordered notifications.
+        if self._pending:
+            self._wake.set()
 
     def store_secret(self, task_id: str, secret: str) -> None:
         set_secret(callback_key(self.registry.home, task_id), secret)
@@ -83,6 +92,8 @@ class Deliveries:
         delete(callback_key(self.registry.home, task_id))
 
     def start(self) -> None:
+        for task in self.registry.tasks.values():
+            self.enqueue(task)
         self._runner = asyncio.create_task(self.run(), name='result-deliveries')
 
     async def stop(self) -> None:
@@ -95,21 +106,38 @@ class Deliveries:
 
     async def run(self) -> None:
         while True:
+            await self._wake.wait()
+            self._wake.clear()
             try:
-                await self.tick()
+                await self.tick(queued=True)
             except Exception:
                 log.error('result delivery sweep failed; will retry')
-            await asyncio.sleep(0.2)
+                await asyncio.sleep(1)
+                self._wake.set()
+                continue
+            deadlines = [self.registry.tasks[t].callback_delivery.get('retry_at', 0)
+                         for t in self._pending if t not in self._callbacks and t in self.registry.tasks
+                         and self.registry.tasks[t].callback_delivery.get('status') == 'pending'
+                         and self.registry.tasks[t].status in TERMINAL_STATUSES]
+            if deadlines:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=max(0.05, min(deadlines) - time.time()))
+                except TimeoutError:
+                    self._wake.set()
 
-    async def tick(self) -> None:
+    async def tick(self, *, queued: bool = False) -> None:
         registry = self.registry
+        if not queued:
+            self._pending.update(t.task_id for t in registry.tasks.values() if pending(t))
         for task_id, callback in list(self._callbacks.items()):
             if callback.done():
                 self._callbacks.pop(task_id)
                 if not callback.cancelled() and callback.exception() is not None:
                     log.error('callback delivery worker failed')
         blocked: set[str] = set()
-        for task in sorted(list(registry.tasks.values()), key=lambda t: (t.created_at, t.task_id)):
+        self._pending = {tid for tid in self._pending if tid in registry.tasks and pending(registry.tasks[tid])}
+        candidates = [registry.tasks[tid] for tid in self._pending]
+        for task in sorted(candidates, key=lambda t: (t.created_at, t.task_id)):
             done = registry._done.get(task.task_id)
             if task.status not in TERMINAL_STATUSES or (done is not None and not done.is_set()):
                 if task.notify_caller and task.caller_session_id:
@@ -124,6 +152,7 @@ class Deliveries:
                 active = self._callbacks.get(task.task_id)
                 if (active is None or active.done()) and time.time() >= task.callback_delivery.get('retry_at', 0):
                     self._callbacks[task.task_id] = asyncio.create_task(self.callback(task))
+                    self._callbacks[task.task_id].add_done_callback(lambda _: self._wake.set())
 
     async def notify(self, task: Task) -> None:
         registry = self.registry
@@ -166,7 +195,15 @@ class Deliveries:
         registry.save()
         await registry.flush_state()
         try:
-            payload = {'ok': True, **await registry.get_result(task.task_id)}
+            if task.callback_view == 'event':
+                from agent_bridge.observe import event
+                payload = dict(ok=True, status=task.status.value, **event(await registry.check_task(task.task_id, view='compact')))
+            elif task.callback_view == 'summary':
+                payload = {'ok': True, **await registry.check_task(task.task_id, view='compact')}
+            else:
+                payload = {'ok': True, **await registry.get_result(task.task_id)}
+                if payload.get('has_more'):
+                    payload['page_hint'] = 'Fetch subsequent pages with get_result and next_cursor.'
             body = json.dumps(payload, ensure_ascii=False).encode()
             timestamp = str(int(time.time()))
             headers = {'Content-Type': 'application/json', 'X-Agent-Bridge-Task': task.task_id,

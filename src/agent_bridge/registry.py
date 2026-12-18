@@ -8,12 +8,14 @@ import logging
 import os
 import time
 import uuid
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import psutil
 
+from agent_bridge import changes, review
 from agent_bridge.adapters import build_adapter
 from agent_bridge.adapters.acp import AcpAdapter, AcpError
 from agent_bridge.adapters.base import Adapter
@@ -28,6 +30,7 @@ from agent_bridge.config import (
 )
 from agent_bridge.delivery import Deliveries, pending, validate_callback
 from agent_bridge.diagnostics import redact_diagnostic
+from agent_bridge.events import TaskEvents
 from agent_bridge.grok_observe import observe_grok_session
 from agent_bridge.kimi_observe import observe_kimi_session
 from agent_bridge.models import (
@@ -49,9 +52,10 @@ from agent_bridge.persist import (
     file_lock,
     read_json_strict,
 )
-from agent_bridge.probes import probe_agent
+from agent_bridge.probes import fast_probe, probe_agent
 from agent_bridge.processes import count_sibling_servers, owner_alive, process_create_time, reap_orphans
 from agent_bridge.quota import QuotaCache, fetch_quota, looks_like_quota_error, provider_table, unknown_quota
+from agent_bridge.reader import TaskReader, View, digest, validate_view
 from agent_bridge.secrets import cloud_key, load_callback_secret, migrate, redact
 from agent_bridge.transcript import (
     append_event,
@@ -60,10 +64,12 @@ from agent_bridge.transcript import (
     forget_session,
     forget_worker_activity,
     mark_worker_activity,
+    notify_event,
     page_events,
     read_events,
     read_events_tail,
     recent_activity,
+    turn,
     worker_silence_sec,
 )
 from agent_bridge.worker_env import (
@@ -171,6 +177,10 @@ class Registry:
         runtime_context: RuntimeContext | None = None,
     ) -> None:
         self.home = home
+        self.metrics: Counter[str] = Counter()
+        self.timings: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=512))
+        self.reader = TaskReader(home)
+        self.events = TaskEvents()
         self.config = config
         self.sessions: dict[str, Session] = {}
         self.tasks: dict[str, Task] = {}
@@ -182,6 +192,7 @@ class Registry:
         self._idle: dict[str, asyncio.Task[None]] = {}
         self._bg: dict[str, asyncio.Task[None]] = {}
         self._cancel_requested: set[str] = set()
+        self._readers: Counter[str] = Counter()
         self._lock = asyncio.Lock()
         self._last_activity = time.monotonic()
         self._watchdog: asyncio.Task[None] | None = None
@@ -192,6 +203,8 @@ class Registry:
         self.runtime_context = _resolve_runtime_context(runtime_context)
         self.dispatch_enabled = self.runtime_context == "coordinator"
         self._sibling_cache: tuple[float, int] | None = None
+        self._probe_slots = asyncio.Semaphore(6)
+        self._fast_rows: dict[str, tuple[float, dict]] = {}
         self._quota_cache = QuotaCache(config.quota.cache_sec)
         self._stopping = False
         self.worker_tokens = WorkerTokens()
@@ -300,7 +313,10 @@ class Registry:
         lock_path = path.with_name(f"{path.name}.lock")
         for attempt in range(STATE_WRITE_ATTEMPTS):
             try:
+                started = time.perf_counter()
                 with file_lock(lock_path, timeout_sec=STATE_LOCK_TIMEOUT_SEC):
+                    acquired = time.perf_counter()
+                    self.timings["lock_ms"].append((acquired - started) * 1000)
                     disk = read_json_strict(path, {})
                     if not isinstance(disk, dict):
                         disk = {}
@@ -324,6 +340,8 @@ class Registry:
                             ),
                         },
                     )
+                self.timings["write_ms"].append((time.perf_counter() - acquired) * 1000)
+                self.timings["transaction_ms"].append((time.perf_counter() - started) * 1000)
                 return
             except PermissionError:
                 if attempt + 1 == STATE_WRITE_ATTEMPTS:
@@ -331,7 +349,9 @@ class Registry:
                 time.sleep(STATE_WRITE_RETRY_BASE_SEC * (2**attempt))
 
     def save(self) -> None:
+        started = time.perf_counter()
         self._pending_state = self._own_rows()
+        self.timings["snapshot_ms"].append((time.perf_counter() - started) * 1000)
         self._save_gen += 1
         self._pending_gen = self._save_gen
         try:
@@ -508,6 +528,7 @@ class Registry:
                 continue
             self._stamp_owner(task)
             if task.status in {TaskStatus.queued, TaskStatus.running}:
+                task.seq += 1
                 task.status = TaskStatus.failed
                 task.error = "bridge_restarted"
                 task.finished_at = iso()
@@ -619,15 +640,36 @@ class Registry:
                 return task
         return None
 
-    async def list_agents(self) -> list[dict]:
+    async def list_agents(self, probe: str = "full", quota: str | None = None,
+                          agent: str | None = None) -> list[dict]:
+        if probe not in {"fast", "full"} or quota not in {None, "skip", "cached", "refresh"}:
+            raise ValueError("invalid probe or quota selection")
+        mode = quota or ("skip" if probe == "fast" else "auto")
+
         async def describe(cfg: AgentConfig) -> dict:
-            row = await probe_agent(cfg, self.config.env)
-            row["quota"] = await self._quota_for(cfg, available=bool(row.get("available")))
-            return row
+            async with self._probe_slots:
+                env = None
+                if probe == "fast":
+                    saved = self._fast_rows.get(cfg.name)
+                    if saved is None or time.monotonic() - saved[0] > 10:
+                        item = await asyncio.to_thread(fast_probe, cfg)
+                        item["probed_at"] = iso()
+                        self._fast_rows[cfg.name] = (time.monotonic(), item)
+                    row = self._fast_rows[cfg.name][1].copy()
+                else:
+                    if cfg.protocol not in {"fake", "cloud"}:
+                        env = await asyncio.to_thread(build_worker_env, cfg.env, config=self.config.env, log_fill=False)
+                    row = await probe_agent(cfg, self.config.env, resolved_env=env)
+                if mode == "skip":
+                    row["quota"] = unknown_quota("not queried").model_dump(mode="json")
+                else:
+                    row["quota"] = await self._quota_for(cfg, available=bool(row.get("available")), mode=mode, env=env)
+                return row
 
-        return list(await asyncio.gather(*(describe(cfg) for cfg in self.config.agents.values())))
+        configs = [self.config.get(agent)] if agent else list(self.config.agents.values())
+        return list(await asyncio.gather(*(describe(cfg) for cfg in configs)))
 
-    async def _quota_for(self, cfg: AgentConfig, *, available: bool) -> dict:
+    async def _quota_for(self, cfg: AgentConfig, *, available: bool, mode: str = "auto", env: dict[str, str] | None = None) -> dict:
         """The ``quota`` block for one ``list_agents`` row. Never raises, never gates ``available``."""
         if cfg.protocol == 'cloud':
             return unknown_quota('cloud usage is reported per task; no quota probe').model_dump(mode='json')
@@ -637,14 +679,15 @@ class Registry:
         if not available:
             return unknown_quota("worker command not found").model_dump(mode="json")
         try:
-            env = await asyncio.to_thread(build_worker_env, cfg.env, config=self.config.env, log_fill=False)
+            if env is None:
+                env = await asyncio.to_thread(build_worker_env, cfg.env, config=self.config.env, log_fill=False)
         except Exception as exc:
             log.warning("could not build the worker env for %s quota lookup: %s", cfg.name, exc)
             return unknown_quota(f"worker environment unavailable: {type(exc).__name__}").model_dump(mode="json")
         return await fetch_quota(
             cfg,
             env,
-            cache=self._quota_cache,
+            cache=self._quota_cache, mode=mode,
             timeout_sec=quota_cfg.timeout_sec,
             providers=provider_table(self.config),
         )
@@ -718,6 +761,15 @@ class Registry:
             )
         return {"coordinator": self.coordinator_status(), "path": str(path), "notes": notes}
 
+    async def lookup_request(self, request_id: str) -> dict:
+        rid = str(uuid.UUID(request_id))
+        binding = self._requests.get(rid)
+        task = self.tasks.get(binding[1]) if binding else None
+        if task is None:
+            raise KeyError("request unknown, expired or owned by another instance")
+        return dict(request_id=rid, task_id=task.task_id, session_id=task.session_id,
+                    status=task.status, persisted=await self.flush_state())
+
     async def dispatch_task(
         self,
         agent: str,
@@ -734,12 +786,27 @@ class Registry:
         notify_caller: bool = False,
         caller_session_id: str | None = None,
         callback_url: str | None = None,
+        callback_view: str | None = None,
         callback_secret_name: str | None = None,
         notification_source_task_id: str | None = None,
         remote_origin: bool = False,
+        result_schema: str | None = None, review_scope: str = "", context_refs: list[dict] | None = None,
+        require_resume: bool = False, response_view: View = "standard",
     ) -> dict:
         if not self.dispatch_enabled:
             raise RuntimeError(NESTED_DISPATCH_ERROR)
+        receipt_started = time.perf_counter()
+        validate_view(response_view)
+        if result_schema not in (None, "review/v1") or bool(result_schema) != bool(review_scope.strip()):
+            raise ValueError("review/v1 requires a frozen review_scope")
+        if len(review_scope) > 4000 or review_scope != review_scope.strip():
+            raise ValueError("invalid review_scope")
+        if type(require_resume) is not bool or (require_resume and not session_id):
+            raise ValueError("require_resume needs an existing session")
+        if context_refs:
+            if remote_origin or not isinstance(context_refs, list):
+                raise PermissionError("invalid context references")
+            await asyncio.to_thread(review.context, self.home, self.tasks, context_refs, caller_session_id)
         validate_selection(model, 'model')
         validate_selection(effort, 'effort')
         if caller_session_context.get() is not None and callback_secret_name is not None:
@@ -754,6 +821,8 @@ class Registry:
             raise ValueError('hub max_depth exceeded')
         if caller_task and caller_task.notification_source_task_id:
             notify_caller, callback_url, callback_secret_name = False, None, None
+        if callback_view not in {None, "event", "summary", "full"}:
+            raise ValueError("invalid callback_view")
         callback_secret = load_callback_secret(callback_secret_name)
         await validate_callback(callback_url, callback_secret, allow_insecure=self.config.hub.allow_insecure_callbacks)
         if notify_caller and (not caller_session_id or caller_session_id not in self.sessions):
@@ -792,6 +861,12 @@ class Registry:
             request += (repo, ref)
         legacy_request = request if not any((notify_caller, caller_session_id, callback_url, callback_secret_name)) else None
         request += (notify_caller, caller_session_id, callback_url, callback_secret_name)
+        if result_schema or context_refs or require_resume:
+            request += (result_schema, review_scope, context_refs, require_resume)
+            legacy_request = None
+        if callback_view:
+            request += (callback_view,)
+            legacy_request = None
         async with self._lock:
             if request_id is not None and request_id in self._requests:
                 previous_fp, task_id = self._requests[request_id]
@@ -866,6 +941,8 @@ class Registry:
                 session.call_depth = max(session.call_depth, depth)
             task = Task(
                 call_depth=session.call_depth,
+                result_schema=result_schema, review_scope=review_scope, context_refs=context_refs or [],
+                require_resume=require_resume, context_epoch=session.context_epoch,
                 task_id=_new_id("task"),
                 session_id=session.session_id,
                 agent=agent,
@@ -881,6 +958,7 @@ class Registry:
                 notify_caller=notify_caller,
                 caller_session_id=caller_session_id,
                 callback_url=callback_url,
+                callback_view=callback_view or "event",
                 callback_signed=callback_secret is not None,
                 caller_delivery={'status': 'pending'} if notify_caller else {},
                 callback_delivery={'status': 'pending', 'attempts': 0} if callback_url else {},
@@ -891,7 +969,11 @@ class Registry:
             if notification_source_task_id:
                 session.notification_receipts[notification_source_task_id] = task.task_id
             self._stamp_owner(task)
+            if resolved_cwd and any(t.cwd == resolved_cwd and t.status not in TERMINAL_STATUSES
+                                    for t in self.tasks.values()):
+                task.warnings.append("Shared workspace: changes cannot be attributed to one worker. Consider a separate worktree.")
             self.tasks[task.task_id] = task
+            self.deliveries.enqueue(task)
             if request_id is not None:
                 self._requests[request_id] = (_request_fingerprint(request), task.task_id)
             self._done[task.task_id] = asyncio.Event()
@@ -908,13 +990,16 @@ class Registry:
                 session.session_id,
                 agent,
             )
-            try:
-                persisted = await self.flush_state()
-            finally:
-                # Even when the caller cancels mid-flush, the registered task
-                # must still start — a request_id retry would otherwise reuse
-                # a row that never runs.
+        # The ID, binding, busy session and snapshot are now reserved. Other
+        # sessions may join this flush without waiting behind a disk write.
+        try:
+            persisted = await self.flush_state()
+        finally:
+            # A disconnected caller cannot strand an accepted request. An
+            # explicit cancellation during the flush must never start a turn.
+            if task.status == TaskStatus.queued and task.task_id not in self._cancel_requested and not self._stopping:
                 self._bg[task.task_id] = asyncio.create_task(self._run_task(task.task_id), name=f"task-{task.task_id}")
+        self.timings["dispatch_ms"].append((time.perf_counter() - receipt_started) * 1000)
         return {
             "task_id": task.task_id,
             "session_id": session.session_id,
@@ -922,6 +1007,7 @@ class Registry:
             "model": task.model,
             "effort": task.effort,
             "persisted": persisted,
+            **({"notification_cost": "additional worker turn"} if notify_caller else {}),
             **({"request_id": request_id, "reused": False} if request_id is not None else {}),
         }
 
@@ -930,6 +1016,7 @@ class Registry:
         task = self.tasks[task_id]
         session = self.sessions[task.session_id]
         adapter = self._adapter_for(session)
+        task.seq += 1
         task.status = TaskStatus.running
         task.started_at = iso()
         session.proc_state = ProcState.busy
@@ -938,6 +1025,8 @@ class Registry:
         watch = None
         before: dict[str, tuple[int, int]] | None = None
         worker_context = None
+        turn_token = turn.set(task)
+        publish_token = notify_event.set(self.events.publish)
         try:
             self.worker_tokens.active.add(session.session_id)
             if session.remote_origin:
@@ -949,7 +1038,9 @@ class Registry:
                 worker_context = hub_worker_context.set(env)
             mark_worker_activity(session.session_id, self.home)
             if self.config.get(session.agent).protocol != 'cloud':
+                scan_start = time.perf_counter()
                 before = await asyncio.to_thread(snapshot_workspace, task.cwd)
+                self.timings["workspace_scan_ms"].append((time.perf_counter() - scan_start) * 1000)
             agent_cfg = self.config.get(session.agent)
             limit = agent_cfg.stall_timeout_sec
             turn_cap = agent_cfg.turn_timeout_sec
@@ -961,20 +1052,43 @@ class Registry:
                 if limit > 0 or turn_cap > 0
                 else None
             )
-            turn_task = task
+            previous_native = session.native_session_id
+            if task.require_resume and not previous_native:
+                raise RuntimeError("resume required but native context unavailable, prompt not sent")
+            extra = ""
+            if task.context_refs:
+                extra = await asyncio.to_thread(review.context, self.home, self.tasks, task.context_refs,
+                                                task.caller_session_id)
+            if task.result_schema:
+                extra += review.instructions(task.review_scope)
+            turn_task = task.model_copy(update={"message": task.message + extra}) if extra else task
             if isinstance(adapter, CloudAdapter) and self.config.hub.remote.enabled:
                 _, instructions = self.remote.issue(task)
-                turn_task = task.model_copy(update={'message': task.message + instructions})
+                turn_task = task.model_copy(update={'message': turn_task.message + instructions})
             result = await adapter.run_turn(session, turn_task)
+            if turn_task is not task:
+                task.resume_status = turn_task.resume_status
+            if task.resume_status == "unknown" and result.native_session_id:
+                if previous_native:
+                    task.resume_status = "restored" if previous_native == result.native_session_id else "recreated"
+                else:
+                    task.resume_status = "new" if not session.turns else "recreated"
+            if task.resume_status == "recreated":
+                session.context_epoch += 1
+            task.context_epoch = session.context_epoch
+            session.resume_status = task.resume_status
             task.remote.update(result.remote)
             if result.native_session_id:
                 session.native_session_id = result.native_session_id
+            result.text = redact(result.text.replace("\r\n", "\n").replace("\r", "\n"))
             task.result_chars = len(result.text)
+            task.result_head = result.text[:300]
+            task.revision = digest(result.text)
             # Worker-derived text crosses the trust boundary here: scrub
             # before it lands in state.json/transcripts/MCP replies.
-            task.warnings = [redact_diagnostic(w) for w in result.warnings]
+            task.warnings.extend(redact_diagnostic(w) for w in result.warnings)
             try:
-                atomic_write_text(result_path(task.task_id, self.home), result.text)
+                await asyncio.to_thread(atomic_write_text, result_path(task.task_id, self.home), result.text)
                 task.result_text = _tail(result.text)
             except OSError as exc:
                 task.result_text = _tail(result.text, RESULT_STORE_MAX)
@@ -983,10 +1097,7 @@ class Registry:
                 )
                 log.exception("could not persist full result for task %s", task.task_id)
             if before is not None:
-                inside_changed, outside_changed = await asyncio.to_thread(
-                    merge_files_changed, task.cwd, result.files_changed, before
-                )
-                self._set_files_changed(task, inside_changed, outside_changed)
+                await self._collect_changes(task, result.files_changed, before)
             task.usage = result.usage
             if session.agent == "grok" and agent_cfg.protocol != 'cloud':
                 observed = await asyncio.to_thread(observe_grok_session, session.cwd, session.native_session_id)
@@ -1008,6 +1119,9 @@ class Registry:
                 # log. Report the last model/effort the adapter applied.
                 task.observed_model = result.observed_model
                 task.observed_effort = result.observed_effort
+            if task.result_schema and not result.error and result.stop_reason != "cancelled":
+                task.review = await asyncio.to_thread(review.store, self.home, task.task_id, result.text,
+                                                      task.review_scope, task.warnings)
             # cancel_task's timeout path may already have finalized this task
             # as cancelled; a late turn result must not overwrite that.
             if task.status not in TERMINAL_STATUSES:
@@ -1029,6 +1143,10 @@ class Registry:
                 task.status = TaskStatus.cancelled
                 task.stop_reason = "cancelled"
         except Exception as exc:
+            if task.resume_status == "recreated" and session.resume_status != "recreated":
+                session.context_epoch += 1
+                task.context_epoch = session.context_epoch
+                session.resume_status = "recreated"
             if isinstance(exc, AcpError):
                 log.warning("task %s failed: %s; failure=%s", task_id, exc, exc.failure.model_dump())
             else:
@@ -1045,6 +1163,8 @@ class Registry:
                     task.failure = exc.failure if isinstance(exc, AcpError) else None
                     task.stop_reason = "error"
         finally:
+            notify_event.reset(publish_token)
+            turn.reset(turn_token)
             self.worker_tokens.active.discard(session.session_id)
             process = self.worker_tokens.processes.get(session.session_id)
             if process is None or process.returncode is not None:
@@ -1065,10 +1185,7 @@ class Registry:
                     task.files_changed_state = FilesChangedState.unavailable
                 else:
                     try:
-                        inside_changed, outside_changed = await asyncio.to_thread(
-                            merge_files_changed, task.cwd, [], before
-                        )
-                        self._set_files_changed(task, inside_changed, outside_changed)
+                        await self._collect_changes(task, [], before)
                     except Exception as exc:
                         task.files_changed_state = FilesChangedState.unavailable
                         task.warnings.append(
@@ -1093,7 +1210,12 @@ class Registry:
                 flush_session(session.session_id, self.home)
             except OSError:
                 log.exception("could not flush transcript for task %s", task.task_id)
+            task.seq += 1
+            already_done = self._done[task_id].is_set()
             self._done[task_id].set()
+            if not already_done:
+                self.events.publish(task_id, "terminal")
+            self.deliveries.enqueue(task)
             self._bg.pop(task_id, None)
             self.save()
             duration_ms = int((time.monotonic() - started_monotonic) * 1000)
@@ -1110,6 +1232,33 @@ class Registry:
                 (task.error or "")[:500],
             )
             self._schedule_idle(session.session_id)
+
+    async def _collect_changes(self, task: Task, reported: list[str], before: dict) -> None:
+        evidence: dict = {}
+        inside, outside = await asyncio.to_thread(merge_files_changed, task.cwd, reported, before, evidence=evidence)
+        try:
+            task.change_summary = await asyncio.to_thread(
+                changes.store, self.home, task.task_id, inside, outside, evidence, self.config.get(task.agent).generated_dirs)
+        except (OSError, UnicodeError) as exc:
+            task.change_summary = {"coverage": "write_failed"}
+            task.warnings.append(f"change evidence unavailable: {type(exc).__name__}")
+        self._set_files_changed(task, inside, outside)
+
+    @contextlib.contextmanager
+    def reading(self, task_id: str):
+        task = self._require_task(task_id, allow_disk=True)
+        self._readers[task_id] += 1
+        try:
+            yield task
+        finally:
+            self._readers[task_id] -= 1
+            if not self._readers[task_id]:
+                del self._readers[task_id]
+
+    async def get_changes(self, task_id: str, cursor: int = 0, limit: int = 50,
+                          category: str | None = None, source: str | None = None, path: str | None = None) -> dict:
+        with self.reading(task_id) as task:
+            return redact(await asyncio.to_thread(changes.read, self.home, task, cursor, limit, category, source, path))
 
     @staticmethod
     def _set_files_changed(task: Task, paths: list[str], outside: list[str] | None = None) -> None:
@@ -1226,8 +1375,8 @@ class Registry:
                     known.add(row["task_id"])
         # task ids are "task_<hex>" (_new_id); narrowing the glob avoids
         # touching unrelated .txt files dropped in results/.
-        for orphan in results_dir.glob("task_*.txt"):
-            task_id = orphan.stem
+        for orphan in [*results_dir.glob("task_*.txt"), *results_dir.glob("task_*.changes.json"), *results_dir.glob("task_*.review.json")]:
+            task_id = orphan.name.removesuffix(".review.json").removesuffix(".changes.json").removesuffix(".txt")
             if task_id in known:
                 continue
             try:
@@ -1243,7 +1392,7 @@ class Registry:
                 log.info("removed orphan result %s (no task row)", orphan.name)
 
     def _drop_task(self, task_id: str) -> None:
-        if task_id in self.tasks and pending(self.tasks[task_id]):
+        if self._readers[task_id] or (task_id in self.tasks and pending(self.tasks[task_id])):
             return
         self.tasks.pop(task_id, None)
         self.deliveries.delete_secret(task_id)
@@ -1253,6 +1402,8 @@ class Registry:
         self._done.pop(task_id, None)
         try:
             result_path(task_id, self.home).unlink(missing_ok=True)
+            result_path(task_id, self.home).with_suffix(".changes.json").unlink(missing_ok=True)
+            result_path(task_id, self.home).with_suffix(".review.json").unlink(missing_ok=True)
         except OSError:
             log.warning("could not remove pruned result for task %s", task_id)
 
@@ -1447,6 +1598,7 @@ class Registry:
         return hint
 
     def _task_snapshot(self, task: Task, include_result: bool = False) -> dict:
+        self.metrics["transcript_tail_reads"] += 1
         events = read_events_tail(task.session_id, self.home)
         payload: dict[str, Any] = {
             "task_id": task.task_id,
@@ -1476,7 +1628,10 @@ class Registry:
             "created_at": task.created_at,
             "started_at": task.started_at,
             "finished_at": task.finished_at,
-            "recent_activity": recent_activity(events),
+            "resume_status": task.resume_status, "context_epoch": task.context_epoch,
+            "review": task.review,
+            "recent_activity": [task.activity] if task.activity else recent_activity([
+                e for e in events if e.get("task_id") == task.task_id and e.get("type") not in {"raw", "prompt_sent"}]),
         }
         if task.task_id not in self.tasks:
             # Read via the disk fallback: values are the other instance's
@@ -1536,74 +1691,76 @@ class Registry:
             payload["persisted"] = persisted
         return redact(payload)
 
-    async def wait_task(self, task_id: str, timeout_sec: float = DEFAULT_WAIT_SEC) -> dict:
+    def _project(self, task: Task, view: View, include_result: bool = False) -> dict:
+        validate_view(view)
+        finalizing = task.status in TERMINAL_STATUSES and task.task_id in self._bg
+        if view == "compact":
+            return self.reader.snapshot(task, local=task.task_id in self.tasks, finalizing=finalizing)
+        data = self._task_snapshot(task, include_result)
+        if finalizing:
+            data["finalizing"] = True
+        if view == "full":
+            data.update(seq=task.seq, revision=task.revision, changes=task.change_summary)
+        return data
+
+    async def wait_task(self, task_id: str, timeout_sec: float = DEFAULT_WAIT_SEC, view: View = "standard") -> dict:
+        self.metrics["wait_calls"] += 1
+        validate_view(view)
         task = self._require_task(task_id)
         event = self._done.setdefault(task_id, asyncio.Event())
-        if task.status not in TERMINAL_STATUSES:
+        if task.status not in TERMINAL_STATUSES or task_id in self._bg:
             try:
                 await asyncio.wait_for(event.wait(), timeout=timeout_sec)
             except TimeoutError:
-                return redact({"timed_out": True, **self._task_snapshot(self.tasks[task_id])})
-        # A terminal answer must also be on disk, not merely queued
-        # behind the background flusher.
+                return redact({"timed_out": True, **self._project(task, view)})
         return redact({
             "timed_out": False,
             "persisted": (await self._persisted(task)) is True,
-            **self._task_snapshot(self.tasks[task_id], include_result=True),
+            **self._project(task, view, include_result=True),
         })
 
-    async def check_task(self, task_id: str) -> dict:
+    async def check_task(self, task_id: str, view: View = "standard") -> dict:
         task = self._require_task(task_id, allow_disk=True)
-        return await self._with_persisted(task, self._task_snapshot(task))
+        return await self._with_persisted(task, self._project(task, view))
 
     async def get_result(
         self,
         task_id: str,
         cursor: int = 0,
         max_chars: int = RESULT_PAGE_MAX_CHARS,
+        view: View = "standard",
+        include_metadata: bool = True,
+        include_files: bool | None = None,
+        max_bytes: int | None = None,
     ) -> dict:
         if cursor < 0:
             raise ValueError("cursor must be non-negative")
         if not 1 <= max_chars <= RESULT_PAGE_MAX_CHARS:
             raise ValueError(f"max_chars must be between 1 and {RESULT_PAGE_MAX_CHARS}")
-        task = self._require_task(task_id, allow_disk=True)
-        path = result_path(task.task_id, self.home)
-        artifact = path.is_file()
-        try:
-            text = path.read_text(encoding="utf-8") if artifact else task.result_text
-        except OSError as exc:
-            log.warning("could not read full result for task %s: %s", task.task_id, exc)
-            artifact = False
-            text = task.result_text
-        if cursor > len(text):
-            raise ValueError(f"cursor exceeds result length ({len(text)})")
-        end = min(len(text), cursor + max_chars)
-        has_more = end < len(text)
-        payload = self._task_snapshot(task)
-        payload.update(
-            {
-                "result_text": text[cursor:end],
-                "result_offset": cursor,
-                "result_total_chars": len(text) if artifact else (task.result_chars or len(text)),
-                "next_cursor": end if has_more else None,
-                "has_more": has_more,
-                "result_truncated": has_more,
-                "result_complete": artifact,
-                "result_source": "artifact" if artifact else "legacy_state",
-                "usage": task.usage,
-                "hint": self._result_hint(
-                    task,
-                    "Continue with next_cursor while has_more is true. "
-                    "Use get_transcript for the detailed turn log.",
-                ),
-            }
-        )
+        validate_view(view)
+        with self.reading(task_id) as task:
+            page = await asyncio.to_thread(self.reader.page, task, cursor, max_chars, max_bytes)
+        payload = self._project(task, view) if include_metadata else {"task_id": task_id, "status": task.status.value}
+        if include_files is True:
+            payload.update(files_changed=task.files_changed, files_outside_cwd=task.files_outside_cwd)
+        elif include_files is False:
+            payload.pop("files_changed", None)
+            payload.pop("files_outside_cwd", None)
+        if include_metadata and view != "compact":
+            payload.update(usage=task.usage, hint=self._result_hint(
+                task, "Continue with next_cursor while has_more is true. Use get_transcript for the detailed turn log."))
+        payload.update(page)
         return await self._with_persisted(task, payload)
 
-    def get_transcript(self, session_id: str, offset: int = 0, limit: int = 50, kinds: list[str] | None = None) -> dict:
+    def get_transcript(self, session_id: str, offset: int = 0, limit: int = 50, kinds: list[str] | None = None, task_id: str | None = None) -> dict:
         if session_id not in self.sessions and not transcript_path(session_id, self.home).is_file():
             raise KeyError(f"unknown session {session_id}")
         events = read_events(session_id, self.home)
+        if task_id is not None:
+            task = self._require_task(task_id, allow_disk=True)
+            if task.session_id != session_id:
+                raise ValueError("task/session mismatch")
+            events = [e for e in events if e.get("task_id") == task_id]
         return page_events(events, offset=offset, limit=limit, kinds=kinds)
 
     async def cancel_task(self, task_id: str) -> dict:
@@ -1621,7 +1778,7 @@ class Registry:
         if bg is not None:
             bg.cancel()
             await asyncio.wait({bg}, timeout=15)
-        else:
+        elif task.status != TaskStatus.queued:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._done[task_id].wait(), timeout=15)
         if not self._done[task_id].is_set():
@@ -1634,7 +1791,13 @@ class Registry:
             if task.started_at is None and session.proc_state == ProcState.spawning:
                 session.proc_state = ProcState.idle_unloaded
             self._bg.pop(task_id, None)
+            self._cancel_requested.discard(task_id)
+            task.seq += 1
+            already_done = self._done[task_id].is_set()
             self._done[task_id].set()
+            if not already_done:
+                self.events.publish(task_id, "terminal")
+            self.deliveries.enqueue(task)
             self.save()
         task = self.tasks[task_id]
         return await self._with_persisted(task, self._task_snapshot(task))
@@ -1655,6 +1818,7 @@ class Registry:
                     "native_session_id": session.native_session_id,
                     "proc_state": session.proc_state.value,
                     "turns": session.turns,
+                    "resume_status": session.resume_status, "context_epoch": session.context_epoch,
                     "title": session.title,
                     "model": session.model,
                     "effort": session.effort,

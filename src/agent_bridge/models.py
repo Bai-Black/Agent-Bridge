@@ -118,6 +118,8 @@ class Session(BaseModel):
     effort: EffortSelection | None = None
     title: str | None = None
     turns: int = 0
+    context_epoch: int = 0
+    resume_status: str = "unknown"
     created_at: str = Field(default_factory=iso)
     last_active_at: str = Field(default_factory=iso)
     pid: int | None = None
@@ -141,6 +143,7 @@ class Task(BaseModel):
     notify_caller: bool = False
     callback_url: str | None = None
     callback_signed: bool = False
+    callback_view: str = "full"
     caller_delivery: dict[str, Any] = Field(default_factory=dict)
     callback_delivery: dict[str, Any] = Field(default_factory=dict)
     notification_source_task_id: str | None = None
@@ -160,6 +163,18 @@ class Task(BaseModel):
     stop_reason: str | None = None
     result_text: str = ""
     result_chars: int = 0
+    result_head: str = ""
+    activity: str | None = None
+    resume_status: str = "unknown"
+    context_epoch: int = 0
+    require_resume: bool = False
+    result_schema: str | None = None
+    review_scope: str = ""
+    context_refs: list[dict[str, Any]] = Field(default_factory=list)
+    review: dict[str, Any] = Field(default_factory=dict)
+    revision: str | None = None
+    seq: int = 0
+    change_summary: dict[str, Any] = Field(default_factory=dict)
     files_changed: list[str] = Field(default_factory=list)
     files_changed_total: int = 0
     files_changed_truncated: bool = False
@@ -180,6 +195,7 @@ class Task(BaseModel):
 
 
 class TranscriptEvent(BaseModel):
+    task_id: str | None = None
     ts: str = Field(default_factory=iso)
     type: str
     data: dict[str, Any] = Field(default_factory=dict)

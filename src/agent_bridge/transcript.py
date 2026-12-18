@@ -4,16 +4,19 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.models import TranscriptEvent
+from agent_bridge.models import Task, TranscriptEvent
 from agent_bridge.paths import transcript_path
 from agent_bridge.secrets import redact
 
 log = logging.getLogger(__name__)
+notify_event: ContextVar[Callable[[str, str], None] | None] = ContextVar("notify_event", default=None)
+turn: ContextVar[Task | None] = ContextVar("transcript_turn", default=None)
 
 PAGE_BYTE_BUDGET = 8000
 BUFFER_BYTE_LIMIT = 64 * 1024
@@ -48,7 +51,6 @@ def _flush_locked(path: Path, buffer: _Buffer) -> None:
     buffer.lines.clear()
     buffer.size = 0
     buffer.first_pending_at = None
-    _parse_cache.pop(path, None)
 
 
 def _pending_text(path: Path) -> str:
@@ -68,15 +70,32 @@ WORKER_ACTIVITY_TYPES = frozenset(
         "tool_call",
         "tool_call_update",
         "plan",
+        "checkpoint",
         "raw",
     }
 )
 
 
 def append_event(session_id: str, event_type: str, data: dict[str, Any] | None = None, home: Path | None = None) -> TranscriptEvent:
-    event = TranscriptEvent(type=event_type, data=redact(data or {}))
+    task = turn.get()
+    if task and task.session_id != session_id:
+        task = None
+    event = TranscriptEvent(task_id=task.task_id if task else None, type=event_type, data=redact(data or {}))
+    if task and event_type in WORKER_ACTIVITY_TYPES and event.data.get("update_type") != "UserMessageChunk":
+        text = next((event.data.get(k) for k in ("title", "text", "path", "summary") if event.data.get(k)), None)
+        if isinstance(text, str) and text.strip() and text.strip() != task.message.strip():
+            activity = f"{event_type}: {text.strip()[:100]}"
+            if activity != task.activity:
+                task.activity = activity
+                task.seq += 1
     path = transcript_path(session_id, home)
-    line = event.model_dump_json() + "\n"
+    publish = notify_event.get()
+    if task and publish:
+        if event_type in {"warning", "session_recreated"}:
+            publish(task.task_id, "warning")
+        elif event_type == "checkpoint":
+            publish(task.task_id, "checkpoint")
+    line = event.model_dump_json(exclude_none=True) + "\n"
     line_size = len(line.encode("utf-8"))
     now = time.monotonic()
     with _buffers_lock:
@@ -187,7 +206,19 @@ def read_events(session_id: str, home: Path | None = None) -> list[dict[str, Any
     # Torn bytes from a crash mid-write must not kill the read path; the
     # mangled tail line then fails JSON parsing and is skipped like any
     # other malformed line (read_events_tail already decodes this way).
-    persisted = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    persisted = ""
+    if key[0]:
+        with path.open("rb") as stream:
+            if cached and 0 < cached[0][0] < key[0] and not cached[0][2]:
+                stream.seek(cached[0][0] - 1)
+                if stream.read(1) == b"\n":
+                    events = cached[1].copy()
+                else:
+                    stream.seek(0)
+            persisted = stream.read().decode("utf-8", errors="replace")
+    elif cached and cached[0][0] == 0 and 0 < cached[0][2] < len(pending):
+        events = cached[1].copy()
+        pending = pending[cached[0][2]:]
     for line in (persisted + pending).splitlines():
         line = line.strip()
         if not line:

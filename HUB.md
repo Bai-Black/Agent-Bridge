@@ -199,8 +199,10 @@ IDs, status, result preview, files/remote PRs and fetch instructions. Delivery
 turns do not increase call depth; calls made during delivery turns cannot
 request further notifications/callbacks, preventing automatic notification loops.
 
-Callbacks POST the first-page `get_result` JSON (including `ok:true`) to a trusted
-HTTPS endpoint, without redirects. With a secret, verify
+New callbacks default to `callback_view=event`. Set `summary` for compact metadata or
+`full` for the first page of `get_result`. Existing persisted callbacks keep the
+first-page format. Follow `next_cursor` when `has_more` is true. Delivery uses a trusted
+HTTPS endpoint without redirects. With a secret, verify
 `X-Agent-Bridge-Signature: sha256=HEX` as HMAC-SHA256 over
 `timestamp + "." + task_id + "." + raw_body` (UTF-8 prefix, unchanged body bytes).
 Read `X-Agent-Bridge-Timestamp` (Unix seconds) and `X-Agent-Bridge-Task` from the
@@ -381,3 +383,27 @@ A quick tunnel alone is not Cloudflare Access. Never expose admin
 through either tunnel or a permissive ingress catch-all.
 
 [中文](HUB.zh-CN.md)
+
+## Protocol v2 quick start
+
+Run `agent-bridge doctor` to inspect the installation, configuration, command discovery and Hub connection without running a worker or querying quota. Check `backend_status` inside MCP to identify its actual binding. Set `AGENT_BRIDGE_BACKEND` to `auto`, `local` or `require-hub` before reconnecting. Keep existing local tasks on their original connection.
+
+```sh
+agent-bridge doctor --backend require-hub
+agent-bridge call list_agents --probe fast --quota skip
+agent-bridge ask codex 'Review the tests' --async --request-id UUID
+agent-bridge call lookup_request --request-id UUID
+agent-bridge wait TASK_ID --compact --timeout 900
+agent-bridge wait-any FIRST_ID SECOND_ID --compact
+agent-bridge call get_result --task-id TASK_ID --include-metadata false --include-files false
+agent-bridge call get_changes --task-id TASK_ID --category source
+```
+
+- Check `list_agents.protocol_version` and `capabilities`. Fast discovery checks commands only. Authentication, cloud availability and skipped quota remain unknown. Select `agent` for a deep check, with `quota=skip|cached|refresh`. When switching an account in place, an administrator should hold the switch lock, ensure the agent is idle and run `agent-bridge call invalidate_quota --agent NAME` on each instance.
+- `ask --strict-exit` returns 0 on successful retrieval or asynchronous acceptance, 1 on request or write failure, 2 on worker failure, 3 on cancellation, 4 on observation timeout, 5 on incomplete output and 130 on interruption. Compatibility mode prints warnings. Use `--json` for structured results or `--output FILE` for verified atomic export. Evaluate the business verdict independently.
+- Send a UUID on first dispatch. Recover a receipt via `GET /v1/requests/{request_id}`. Failed persistence, pruning or a different live owner can prevent recovery. Avoid blind retries. Use `require_resume=true` for context-dependent work. Inspect `resume_status` and `context_epoch`. Count cumulative conversation usage once.
+- `POST /v1/wait-any` accepts `task_ids`, `after_seq`, `events`, `timeout_sec` and `view`. Events include terminal, warning and checkpoint. Keep cursors with their instance, IDs and filters. Replace local snapshots on `resync_required`. Compact CLI batches reference local files under observations. Interrupting the observer leaves workers running. Resume with the original task IDs.
+- Choose `view=compact|standard|full` for reads or `response_view=compact` for invocation. Check revision, next_cursor and result_complete when paging. Use max_bytes for UTF-8 page budgets. Query `GET /v1/tasks/{task_id}/changes` by category, source or path. Agent generated_dirs defaults to run and artifacts. Workspace observations cannot prove authorship or enforce read-only execution.
+- For structured reviews send `result_schema="review/v1"` and a frozen `review_scope`. Optional context_refs items carry uri (artifact://TASK_ID/result), version (1), chars and sha256 matching the source length and revision. Query `GET /v1/tasks/{task_id}/review` with finding_id, severity, path or markdown. Missing evidence or schema_invalid blocks acceptance. Verification stays pending for an independent validator.
+
+For rollback keep task IDs and return to standard reads, wait_task and get_result. Unsupported write constraints fail before dispatch against older Hubs. The SQLite pilot is isolated from production state.

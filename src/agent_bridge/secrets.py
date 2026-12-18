@@ -16,6 +16,13 @@ SERVICE = 'agent-bridge'
 log = logging.getLogger(__name__)
 _memory: dict[str, str] = {}
 _known: set[str] = set()
+_generation = 0
+
+
+def redaction_generation() -> int:
+    return _generation
+
+
 _warned: set[str] = set()
 
 
@@ -29,44 +36,61 @@ def prompt_secret(prompt: str) -> str:
 
 
 def remember(value: str) -> str:
-    if value:
+    global _generation
+    if value and value not in _known:
         _known.add(value)
+        _generation += 1
     return value
 
 
 def forget(digest: str) -> None:
+    global _generation
     for value in tuple(_known):
         if hashlib.sha256(value.encode(errors='surrogatepass')).hexdigest() == digest:
             _known.discard(value)
-
-
-def _redact_text(value: str, short_exact: bool = True) -> str:
-    value = re.sub(r'(?:abr|abu|abs|abw)_[A-Za-z0-9_-]{43}', '[REDACTED]', value)
-    for secret in sorted(_known, key=len, reverse=True):
-        for form in (secret, json.dumps(secret, ensure_ascii=False)[1:-1], json.dumps(secret)[1:-1]):
-            if len(secret) >= 8:
-                value = value.replace(form, '[REDACTED]')
-            elif short_exact and value == form:
-                value = '[REDACTED]'
-    return value
+            _generation += 1
 
 
 def redact(value: Any) -> Any:
+    # Prepare escaped forms once per tree, never retain forgotten secrets in a cache.
+    forms = [(form, len(secret) >= 8) for secret in sorted(_known.copy(), key=len, reverse=True)
+             for form in dict.fromkeys((secret, json.dumps(secret, ensure_ascii=False)[1:-1],
+                                        json.dumps(secret)[1:-1]))]
+    return _scrub(value, forms, {})
+
+
+def _redact_text(value: str, forms: list[tuple[str, bool]], short_exact: bool = True) -> str:
+    if "ab" in value:
+        value = re.sub(r'(?:abr|abu|abs|abw)_[A-Za-z0-9_-]{43}', '[REDACTED]', value)
+    for form, long in forms:
+        if long:
+            value = value.replace(form, '[REDACTED]')
+        elif short_exact and value == form:
+            value = '[REDACTED]'
+    return value
+
+
+def _scrub(value: Any, forms: list[tuple[str, bool]], memo: dict[str, str]) -> Any:
     if isinstance(value, str):
-        return _redact_text(value)
+        if value in memo:
+            return memo[value]
+        result_text = _redact_text(value, forms)
+        if len(value) <= 256 and len(memo) < 4096:
+            memo[value] = result_text
+        return result_text
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            safe_key = _redact_text(key, short_exact=False) if isinstance(key, str) else key
+            safe_key = _redact_text(key, forms, short_exact=False) if isinstance(key, str) else key
             if safe_key != key:
                 suffix = 1
                 while safe_key in value or safe_key in result:
                     safe_key = f'[REDACTED-{suffix}]'
                     suffix += 1
-            result[safe_key] = redact(item)
+            result[safe_key] = _scrub(item, forms, memo)
         return result
     if isinstance(value, list):
-        return [redact(v) for v in value]
+        return [_scrub(v, forms, memo) for v in value]
     return value
 
 

@@ -3,10 +3,10 @@ const $ = id => document.getElementById(id);
 const labels = {running: '运行中', queued: '排队中', completed: '已完成', cancelled: '已取消', failed: '失败',
   pending: '待交付', delivered: '已送达', retrying: '重试中', in_progress: '执行中', end_turn: '正常结束'};
 const eventLabels = {prompt_sent: '任务指令', message_chunk: '代理回复', thought_chunk: '思考', tool_call: '工具调用',
-  tool_call_update: '工具进展', turn_end: '本轮结束', cloud_status: '云端状态', error: '错误', plan: '执行计划', raw: '运行日志'};
+  tool_call_update: '工具进展', turn_end: '本轮结束', cloud_status: '云端状态', error: '错误', checkpoint: '检查点', plan: '执行计划', raw: '运行日志'};
 let snapshot = {tasks: [], remote: {workspaces: {}}, approvals: [], audit: []};
 let agents = [], selected = null, busy = false, page = 'overview', transcriptOffset = 0, resultCursor = 0, authenticated = false;
-let lastChunk = null;
+let lastChunk = null, detail = null;
 
 function node(tag, text, className) {
   const item = document.createElement(tag);
@@ -34,8 +34,8 @@ function field(grid, label, value, className = '') {
   content.append(value instanceof Node ? value : node('span', values(value)));
   item.append(node('dt', label), content); grid.append(item);
 }
-async function api(path, body, method) {
-  const response = await fetch(path, {method: method || (body === undefined ? 'GET' : 'POST'), credentials: 'same-origin',
+async function api(path, body, method, signal) {
+  const response = await fetch(path, {signal, method: method || (body === undefined ? 'GET' : 'POST'), credentials: 'same-origin',
     headers: {'X-Agent-Bridge-UI': '1', 'Content-Type': 'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
   const data = await response.json();
   if (!response.ok || !data.ok) {
@@ -72,7 +72,14 @@ function renderTasks() {
     const state = node('td'); state.append(node('span', labels[task.status] || task.status, 'badge ' + task.status));
     const actions = node('td'); actions.append(button('详情', () => openTask(task)));
     if (['running', 'queued'].includes(task.status)) actions.append(button('取消', async () => {
-      if (confirm('确认取消任务 ' + task.task_id + '？')) { await api('/v1/tasks/' + task.task_id + '/cancel', {}); await refresh(); }
+      if (confirm((task.permanent_cancel ? '取消将永久终止远程会话。' : '') + '确认取消任务 ' + task.task_id + '？')) { await api('/v1/tasks/' + task.task_id + '/cancel', {}); await refresh(); }
+    }));
+    if (task.attention) state.append(node('small', '需要处理', 'error'));
+    if (task.resume_status === 'recreated') state.append(node('small', '上下文已重建', 'error'));
+    if (task.evidence_incomplete) state.append(node('small', '证据不完整', 'error'));
+    actions.append(button('复制接续命令', async () => {
+      await navigator.clipboard.writeText('agent-bridge wait ' + task.task_id + ' --compact');
+      notice('已复制接续命令');
     }));
     if (delivery(task)) state.append(node('small', delivery(task), 'delivery'));
     row.append(title, node('td', task.agent, 'task-agent'), state, actions);
@@ -164,48 +171,95 @@ function renderMetadata(data) {
   const remoteLabels = {url: '远程地址', pr_urls: 'Pull Requests', branches: '分支', status: '远程状态', status_detail: '状态详情',
     agent_id: '远程代理编号', run_id: '运行编号', session_id: '远程会话编号'};
   for (const [key, value] of Object.entries(data.remote || {})) field(grid, remoteLabels[key] || key, values(value), 'wide mono-value');
+  field(grid, '上下文', data.resume_status === 'recreated' ? '已重建，请重新提供上文' : data.resume_status);
+  if (data.review?.decision) field(grid, '审查', data.review.decision + ' · P0 ' + (data.review.p0 ?? '未知') +
+    ' · P1 ' + (data.review.p1 ?? '未知') + ' · 待独立核验', 'wide');
   field(grid, '变更文件', data.files_changed, 'wide mono-value');
+  if (data.result_complete === false && data.status === 'completed') field(grid, '结果不完整', '仅保留末尾片段或附件不可用', 'wide error');
   field(grid, '错误', data.error, 'wide error'); field(grid, '警告', data.warnings, 'wide');
   $('detail-meta').replaceChildren(grid);
 }
 async function loadTranscript() {
   if (!selected) return;
-  const taskId = selected.task_id;
-  const data = await api('/v1/sessions/' + selected.session_id + '/transcript?offset=' + transcriptOffset + '&limit=100');
-  if (selected?.task_id !== taskId) return;
+  const current = detail;
+  if (current.reading) return;
+  current.reading = true;
+  try {
+  const data = await api('/v1/sessions/' + selected.session_id + '/transcript?offset=' + transcriptOffset + '&limit=100&task_id=' + selected.task_id, undefined, undefined, current.controller?.signal);
+  if (detail !== current) return;
   const events = data.events || [];
   if (events.length) {
     appendTranscript(events);
     transcriptOffset += events.length;
   }
   $('more-transcript').hidden = !data.has_more;
-  if (!$('transcript').textContent) $('transcript').textContent = '';
+  current.logDone = current.loaded && !data.has_more;
+  } catch (error) {
+    if (current === detail) throw error;
+  } finally { current.reading = false; }
 }
 async function loadResult(append = false) {
-  if (!selected) return;
-  const taskId = selected.task_id;
-  const data = await api('/v1/tasks/' + taskId + '/result?cursor=' + (append ? resultCursor : 0));
-  if (selected?.task_id !== taskId) return;
-  renderMetadata(data);
-  if (append) $('result').textContent += data.result_text || '';
-  else $('result').textContent = data.result_text || data.error || '任务尚未产生结果';
-  resultCursor = data.next_cursor || 0;
-  $('more-result').hidden = !data.has_more;
+  const current = detail;
+  if (!current || current.loading || (append && resultCursor === null)) return;
+  current.loading = true;
+  const cursor = append ? resultCursor : 0;
+  try {
+    const data = await api('/v1/tasks/' + selected.task_id + '/result?cursor=' + cursor,
+      undefined, undefined, current.controller?.signal);
+    if (current !== detail) return;
+    if (append && current.revision !== data.revision) {
+      current.loaded = false;
+      throw new Error('结果版本变化，正在重新加载');
+    }
+    if (data.has_more && !(data.next_cursor > cursor)) throw new Error('无效分页位置');
+    current.metadata = data;
+    current.loaded = ['completed', 'failed', 'cancelled'].includes(data.status) && !data.finalizing;
+    current.revision = data.revision;
+    renderMetadata(data);
+    const panel = $('result'), scroll = panel.scrollTop;
+    panel.textContent = append ? panel.textContent + (data.result_text || '') :
+      data.result_text || data.error || (current.loaded ? '无正文' : '任务尚未产生结果');
+    panel.scrollTop = scroll;
+    resultCursor = data.has_more ? data.next_cursor : null;
+    $('more-result').hidden = !data.has_more;
+  } catch (error) {
+    if (current === detail) throw error;
+  } finally { current.loading = false; }
 }
 async function openTask(task) {
-  selected = task; transcriptOffset = 0; resultCursor = 0; lastChunk = null;
+  detail?.controller?.abort();
+  detail = {controller: typeof AbortController === 'function' ? new AbortController() : null};
+  selected = task; transcriptOffset = 0; resultCursor = null; lastChunk = null;
   $('transcript').textContent = ''; $('result').textContent = ''; $('detail-id').textContent = task.task_id;
-  show('detail'); await loadTranscript(); await loadResult();
+  $('more-result').hidden = true;
+  show('detail'); await Promise.all([loadTranscript(), loadResult()]);
 }
 async function refresh() {
   if (busy || !authenticated) return;
   busy = true;
   try {
-    snapshot = await api('/ui/data'); renderTasks(); renderGateway();
-    const sessionData = await api('/v1/sessions');
+    const next = await api('/ui/data' + (snapshot.version ? '?since=' + snapshot.version : ''));
+    const changed = next.version !== snapshot.version || !next.delta;
+    if (next.delta) {
+      const rows = new Map(snapshot.tasks.map(t => [t.task_id, t]));
+      next.removed.forEach(id => rows.delete(id));
+      next.tasks.forEach(t => rows.set(t.task_id, t));
+      next.tasks = Array.from(rows.values()).sort((a,b) => b.created_at.localeCompare(a.created_at));
+    }
+    snapshot = next;
+    if (changed) renderTasks();
+    if (page === 'gateway' || changed) renderGateway();
+    if (page === 'sessions-page' || changed) {
+      const sessionData = await api('/v1/sessions?view=compact');
     $('sessions').replaceChildren(...sessionData.sessions.map(session => node('p', session.session_id + ' · ' + session.agent + ' · ' + session.proc_state + ' · ' + session.cwd)));
     if (!sessionData.sessions.length) $('sessions').textContent = '暂无会话 · 派发任务后，会话会显示在这里。';
-    if (page === 'detail') { await loadTranscript(); if (!resultCursor) await loadResult(); }
+    }
+    if (page === 'detail' && selected) {
+      const row = snapshot.tasks.find(item => item.task_id === selected.task_id);
+      if (row && detail.loaded) renderMetadata({...detail.metadata, ...row});
+      if (!detail.loaded || (row?.revision && row.revision !== detail.revision)) await loadResult();
+      if (!detail.loaded || !detail.logDone) await loadTranscript();
+    }
     notice('已连接 · 自动刷新中 · ' + new Date().toLocaleTimeString('zh-CN'));
   } catch (error) { notice(error.message, true); } finally { busy = false; }
 }
@@ -214,12 +268,12 @@ async function initialize() {
   history.replaceState(null, '', '/ui');
   try {
     if (code) await api('/ui/login', {code});
-    await api('/ui/data'); authenticated = true;
-    const [agentData, sessionData] = await Promise.all([api('/v1/agents'), api('/v1/sessions')]);
+    snapshot = await api('/ui/data'); authenticated = true;
+    const [agentData, sessionData] = await Promise.all([api('/v1/agents?probe=fast&quota=skip'), api('/v1/sessions?view=compact')]);
     agents = agentData.agents;
     $('agents').replaceChildren(...agents.map(agent => {
       const card = node('div', undefined, 'agent');
-      card.append(node('strong', agent.agent), node('span', agent.available ? '● 可用' : '○ 不可用', agent.available ? 'local' : 'muted'), node('span', agent.protocol, 'muted'));
+      card.append(node('strong', agent.agent), node('span', agent.available === null ? '待验证' : agent.available ? '● 已发现' : '○ 未发现', agent.available ? 'local' : 'muted'), node('span', agent.protocol, 'muted'));
       return card;
     }));
     $('agent-summary').replaceChildren(...agents.map(agent => {
@@ -230,7 +284,7 @@ async function initialize() {
     $('agent-select').replaceChildren(...agents.map(agent => { const option = node('option', agent.agent + ' · ' + agent.protocol); option.value = agent.agent; return option; }));
     $('sessions').replaceChildren(...sessionData.sessions.map(session => node('p', session.session_id + ' · ' + session.agent + ' · ' + session.proc_state + ' · ' + session.cwd)));
     if (!sessionData.sessions.length) $('sessions').textContent = '暂无会话';
-    await refresh();
+    renderTasks(); renderGateway(); notice('已连接');
     for (const [name, path] of Object.entries(snapshot.remote.workspaces)) {
       const option = node('option', name + (path ? '' : ' · 路径不可用')); option.value = name; option.disabled = !path; $('workspace').append(option);
     }
@@ -255,11 +309,34 @@ $('dispatch-form').addEventListener('submit', async event => {
   submit.disabled = true; $('dispatch-status').textContent = '正在派发…';
   try {
     const isAsync = fields.has('async');
-    if (!isAsync) delete body.agent;
-    const result = await api(isAsync ? '/v1/tasks' : '/v1/agents/' + encodeURIComponent(agent) + '/invoke', body);
+    const key = 'bridge.pending.' + Array.from(new Uint8Array(await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(JSON.stringify(body))))).join('.');
+    const previous = sessionStorage.getItem(key);
+    body.request_id = previous || crypto.randomUUID();
+    sessionStorage.setItem(key, body.request_id);
+    $('dispatch-status').textContent = '请求编号 ' + body.request_id;
+    let result;
+    if (previous) {
+      try { result = await api('/v1/requests/' + previous); }
+      catch {
+        if (!confirm('未找到回执，请先核对原实例。再次提交可能重复执行，确认继续？')) return;
+      }
+    }
+    result ||= await api('/v1/tasks', body);
+    sessionStorage.removeItem(key);
     $('dispatch-status').textContent = '已派发：' + result.task_id;
     await refresh(); await openTask({task_id: result.task_id, session_id: result.session_id});
-  } catch (error) { $('dispatch-status').textContent = error.message; } finally { submit.disabled = false; }
+    if (!isAsync) {
+      while (selected?.task_id === result.task_id && page === 'detail' && !detail.loaded && authenticated) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+      }
+    }
+  } catch (error) { $('dispatch-status').textContent = error.message + (body.request_id ? ' · 请求编号 ' + body.request_id : ''); } finally { submit.disabled = false; }
 });
 initialize();
-setInterval(refresh, 3000);
+let lastRefresh = 0;
+setInterval(() => {
+  const active = snapshot.tasks.some(t => ['running', 'queued'].includes(t.status));
+  const interval = document.hidden ? 60000 : active || page === 'gateway' ? 3000 : 15000;
+  if (Date.now() - lastRefresh >= interval) { lastRefresh = Date.now(); refresh(); }
+}, 3000);

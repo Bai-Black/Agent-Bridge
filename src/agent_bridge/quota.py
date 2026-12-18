@@ -15,6 +15,7 @@ never changes ``available``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import ssl
@@ -31,7 +32,7 @@ from pydantic import BaseModel, Field
 
 from agent_bridge.config import AgentConfig, AppConfig
 from agent_bridge.models import iso, utcnow
-from agent_bridge.quota_endpoints import quota_block_reason
+from agent_bridge.quota_endpoints import account_stamp, quota_block_reason
 
 log = logging.getLogger(__name__)
 
@@ -299,6 +300,7 @@ class QuotaCache:
 
     def __init__(self, ttl_sec: float) -> None:
         self.ttl_sec = max(float(ttl_sec), 0.0)
+        self._scope: dict[str, bytes] = {}
         self._fresh: dict[str, tuple[float, QuotaStatus]] = {}
         self._last_good: dict[str, QuotaStatus] = {}
         self._inflight: dict[str, asyncio.Task[QuotaStatus]] = {}
@@ -366,6 +368,7 @@ class QuotaCache:
         self._last_good.pop(name, None)
 
     def clear(self) -> None:
+        self._scope.clear()
         self._fresh.clear()
         self._last_good.clear()
         self._inflight.clear()
@@ -424,21 +427,39 @@ async def fetch_quota(
     cache: QuotaCache,
     timeout_sec: float,
     providers: Mapping[str, QuotaProvider] | None = None,
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Return the ``quota`` dict for one worker. Never raises."""
     if reason := quota_block_reason(cfg, env):
         cache.forget(cfg.name)
         return _dump(unknown_quota(reason))
-    hit = cache.get(cfg.name)
+    provider = resolve_provider(cfg, default_providers() if providers is None else providers)
+    # Only profile selectors enter this private scope. The caller must invalidate
+    # explicitly if an account is switched in place under the same profile.
+    stamp = account_stamp(cfg, env)
+    if stamp is None:
+        cache.forget(cfg.name)
+    profile = {k: v for k, v in env.items() if k.upper().endswith(("_HOME", "_PROFILE", "_CONFIG_DIR"))
+               or k.upper() in {"HOME", "PROFILE", "USERPROFILE", "AGENT_BRIDGE_ACCOUNT_GENERATION"}}
+    scope = hashlib.sha256(json.dumps([provider.source if provider else None, cfg.protocol,
+                                      cfg.command, cfg.fallback_commands, profile, stamp], sort_keys=True).encode()).digest()
+    if cache._scope.setdefault(cfg.name, scope) != scope:
+        cache.forget(cfg.name)
+        cache._scope[cfg.name] = scope
+    hit = None if mode == "refresh" else cache.get(cfg.name)
     if hit is not None:
         return _dump(hit.model_copy(update={"cached": True}))
 
+    if mode == "cached":
+        return _dump(unknown_quota("no current cached reading"))
     task = cache._inflight.get(cfg.name)
     if task is None:
 
         async def lookup() -> QuotaStatus:
             try:
                 status = await _fetch_quota(cfg, env, cache, timeout_sec, providers)
+                if cache._scope.get(cfg.name) != scope and cache._scope.get(cfg.name) is not None:
+                    return unknown_quota("account generation changed during lookup")
                 if cache._inflight.get(cfg.name) is asyncio.current_task():
                     ttl = cache.ttl_sec
                     if status.status == "unknown" or status.stale:

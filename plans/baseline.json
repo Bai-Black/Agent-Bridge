@@ -1,0 +1,114 @@
+{
+  "running": {
+    "one_B": 751,
+    "fields": 33,
+    "fifty_B": 37550,
+    "tail_reads": 50,
+    "activity": [
+      "raw",
+      "raw",
+      "raw",
+      "raw",
+      "raw"
+    ],
+    "previous_visible": true
+  },
+  "deadline": {
+    "waits": 2,
+    "get_result": 1,
+    "status": "running"
+  },
+  "result": {
+    "no_files_wait_B": 6991,
+    "files": 153,
+    "wait_B": 12653,
+    "preview_chars": 2000,
+    "head_kept": false,
+    "default_result_B": 84745,
+    "text_B": 78000,
+    "pages": 13,
+    "pages_B": 165713,
+    "reconstructed": true,
+    "fallback": {
+      "has_more": false,
+      "result_truncated": false,
+      "result_complete": false
+    }
+  },
+  "mcp": {
+    "instructions_B": 2571,
+    "tools_B": 10823,
+    "response_B": 171189,
+    "same_payload": true
+  },
+  "scaling": {
+    "write": {
+      "1": {
+        "snapshot_ms": 0.007,
+        "write_ms": 1.88,
+        "state_B": 15326
+      },
+      "70": {
+        "snapshot_ms": 0.307,
+        "write_ms": 18.012,
+        "state_B": 1022975
+      },
+      "200": {
+        "snapshot_ms": 0.942,
+        "write_ms": 48.344,
+        "state_B": 2922665
+      }
+    },
+    "merge_only": {
+      "153": {
+        "current_ms": 0.188,
+        "proposed_ms": 0.004,
+        "identical": true
+      },
+      "1000": {
+        "current_ms": 7.221,
+        "proposed_ms": 0.045,
+        "identical": true
+      },
+      "5000": {
+        "current_ms": 619.065,
+        "proposed_ms": 0.217,
+        "identical": true
+      }
+    }
+  },
+  "quota": {
+    "A": "ok",
+    "B": "ok",
+    "B_cached": true,
+    "B_after_forget": "exhausted",
+    "provider_calls": [
+      "A",
+      "B"
+    ]
+  },
+  "ask": {
+    "failed": {
+      "exit": 0,
+      "stdout_chars": 0,
+      "reads": 1,
+      "error_visible": false
+    },
+    "cancelled": {
+      "exit": 0,
+      "stdout_chars": 0,
+      "reads": 1,
+      "error_visible": false
+    },
+    "completed": {
+      "exit": 0,
+      "stdout_chars": 60000,
+      "reads": 1,
+      "error_visible": false
+    }
+  },
+  "environment": {
+    "system": "Windows",
+    "python": "3.12.13"
+  }
+}

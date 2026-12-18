@@ -41,6 +41,8 @@ def test_skill_destinations_include_zcode_and_claude(tmp_path):
     dests = skill_destinations(tmp_path)
     assert any(part == ".zcode" for dest in dests for part in dest.parts)
     assert any(part == ".claude" for dest in dests for part in dest.parts)
+    assert tmp_path / ".gemini" / "config" / "skills" / "agent-bridge" / "SKILL.md" in dests
+    assert tmp_path / ".dsh" / "skills" / "agent-bridge" / "SKILL.md" in dests
     assert dests[-1] == tmp_path / ".claude" / "skills" / "agent-bridge" / "SKILL.md"
 
 
@@ -128,7 +130,7 @@ def test_install_skill_works_in_worker_context(tmp_path, monkeypatch):
 
 def test_ensure_coordinator_skill_keeps_local_edits_until_bundle_changes(tmp_path, monkeypatch):
     written = ensure_coordinator_skill(home=tmp_path)
-    assert len(written) == 6
+    assert len(written) == 8
     stamp = skill_stamp_path(tmp_path)
     assert stamp.is_file()
     local = tmp_path / ".codex" / "skills" / "agent-bridge" / "SKILL.md"
@@ -140,7 +142,7 @@ def test_ensure_coordinator_skill_keeps_local_edits_until_bundle_changes(tmp_pat
     new_skill.write_text("# changed coordinator skill\n", encoding="utf-8")
     monkeypatch.setattr("agent_bridge.cli.bundled_skill", lambda: new_skill)
     rewritten = ensure_coordinator_skill(home=tmp_path)
-    assert len(rewritten) == 6
+    assert len(rewritten) == 8
     for dest in rewritten:
         assert dest.read_text(encoding="utf-8") == "# changed coordinator skill\n"
     assert stamp.read_text(encoding="utf-8").strip() != old_digest

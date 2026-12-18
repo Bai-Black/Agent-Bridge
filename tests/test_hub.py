@@ -592,3 +592,32 @@ def test_all_listeners_disable_access_logs(bridge_home, monkeypatch, remote):
     serve()
     assert len(configurations) == (2 if remote else 1)
     assert all(config['access_log'] is False for config in configurations)
+
+
+async def test_wait_any_worker_mixed_batch(worker, tmp_path):
+    client, _, root, env = worker
+    headers = {'Authorization': 'Bearer ' + env['AGENT_BRIDGE_HUB_TOKEN']}
+    peer = (await client.post('/v1/tasks', json=dict(agent='fake', message='peer', cwd=str(tmp_path)),
+                              headers=headers)).json()
+    tid = peer['task_id']
+    for denied in (root['task_id'], 'task_missing_123'):
+        result = await client.post('/v1/wait-any', json=dict(task_ids=[tid, denied]), headers=headers)
+        assert result.status_code == 403 and tid not in result.text and denied not in result.text
+        assert (await client.get(f'/v1/tasks/{denied}/changes', headers=headers)).status_code == 403
+    result = await client.post('/v1/wait-any', json=dict(task_ids=[tid], timeout_sec=5), headers=headers)
+    assert result.json()['events'][0]['task_id'] == tid
+
+
+async def test_hub_compact_receipt_and_result(hub, tmp_path):
+    client, registry = hub
+    rid = 'aec453da-5176-4310-b39a-1d449247c92b'
+    body = dict(agent='fake', message='中文😀', cwd=str(tmp_path), request_id=rid)
+    tid = (await client.post('/v1/tasks', json=body)).json()['task_id']
+    assert (await client.get('/v1/requests/' + rid)).json()['task_id'] == tid
+    assert len(registry.tasks) == 1
+    result = (await client.get(f'/v1/tasks/{tid}/wait?view=compact&timeout_sec=5')).json()
+    assert result['result_complete'] and 'recent_activity' not in result
+    response = await client.get(f'/v1/tasks/{tid}/result?include_metadata=false&include_files=false&max_bytes=4')
+    page = response.json()
+    assert page['result_text'] == '[fak' and 'files_changed' not in page and 'usage' not in page
+    assert (await client.get(f'/v1/tasks/{tid}/result?include_files=maybe')).status_code == 400

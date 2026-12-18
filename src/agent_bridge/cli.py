@@ -31,6 +31,8 @@ SKILL_RELATIVE = (
     Path(".codex") / "skills" / "agent-bridge" / "SKILL.md",
     Path(".kimi-code") / "skills" / "agent-bridge" / "SKILL.md",
     Path(".zcode") / "skills" / "agent-bridge" / "SKILL.md",
+    Path(".gemini") / "config" / "skills" / "agent-bridge" / "SKILL.md",
+    Path(".dsh") / "skills" / "agent-bridge" / "SKILL.md",
     Path(".claude") / "skills" / "agent-bridge" / "SKILL.md",
 )
 
@@ -51,7 +53,10 @@ Usage:
   agent-bridge approvals list|approve ID|deny ID
   agent-bridge tunnel [--name NAME] [--public-url HTTPS_ORIGIN]
   agent-bridge call TOOL [--key value ...]   call a running hub (JSON output)
-  agent-bridge ask AGENT MESSAGE [--cwd DIR] [--repo URL] [--ref REF] [--session-id ID] [--timeout SEC] [--model MODEL] [--effort EFFORT] [--async] [--notify-caller] [--callback-url URL] [--callback-secret]
+  agent-bridge wait TASK_ID [--compact] [--timeout SEC]
+  agent-bridge wait-any TASK_ID ... [--compact] [--after-seq CURSOR] [--timeout SEC]
+  agent-bridge doctor [--backend auto|local|require-hub]
+  agent-bridge ask AGENT MESSAGE [--cwd DIR] [--repo URL] [--ref REF] [--session-id ID] [--timeout SEC] [--model MODEL] [--effort EFFORT] [--async] [--request-id UUID] [--json] [--output FILE] [--strict-exit] [--require-resume] [--notify-caller] [--callback-view event|summary|full] [--callback-url URL] [--callback-secret]
 
 Install:
   uv tool install {GIT_SOURCE}
@@ -221,12 +226,12 @@ def hub_command(args: list[str]) -> None:
     import argparse
     import asyncio
 
-    from agent_bridge.hub import serve
     from agent_bridge.hub_client import discover
 
     parser = argparse.ArgumentParser(prog='agent-bridge ' + args[0])
     ephemeral_secret_name = None
     if args[0] == 'serve':
+        from agent_bridge.hub import serve
         parser.add_argument('--host')
         parser.add_argument('--port', type=int)
         options = parser.parse_args(args[1:])
@@ -237,8 +242,14 @@ def hub_command(args: list[str]) -> None:
         parser.add_argument('message')
         parser.add_argument('--cwd', default=str(Path.cwd()))
         parser.add_argument('--timeout', type=float, default=None)
+        parser.add_argument('--json', action='store_true')
+        parser.add_argument('--strict-exit', action='store_true')
+        parser.add_argument('--output', type=Path)
+        parser.add_argument('--require-resume', action='store_true', default=argparse.SUPPRESS)
+        parser.add_argument('--request-id', default=argparse.SUPPRESS)
         parser.add_argument('--async', dest='async_mode', action='store_true')
         parser.add_argument('--notify-caller', action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS)
+        parser.add_argument('--callback-view', choices=['event', 'summary', 'full'], default=argparse.SUPPRESS)
         parser.add_argument('--callback-url', default=argparse.SUPPRESS)
         parser.add_argument('--callback-secret', action='store_true', default=argparse.SUPPRESS, help='prompt securely for the callback signing secret')
         parser.add_argument('--callback-secret-name', default=argparse.SUPPRESS)
@@ -249,6 +260,10 @@ def hub_command(args: list[str]) -> None:
         parser.add_argument('--session-id', default=argparse.SUPPRESS, help='continue a Bridge session')
         options = parser.parse_args(args[1:])
         tool, values = 'invoke', vars(options)
+        as_json, strict, output = values.pop('json'), values.pop('strict_exit'), values.pop('output')
+        asynchronous = options.async_mode
+        if asynchronous and output:
+            parser.error('--output requires a synchronous ask')
         if values.pop('callback_secret', False):
             if 'callback_secret_name' in values:
                 parser.error('use either --callback-secret or --callback-secret-name')
@@ -275,9 +290,21 @@ def hub_command(args: list[str]) -> None:
                 values[key[2:].replace('-', '_')] = value
 
     async def run() -> dict[str, Any]:
+        from agent_bridge.hub_client import HubClient
         client = await discover()
         if client is None:
+            if args[0] == 'ask':
+                return {'ok': False, 'error': 'no running hub; run agent-bridge doctor'}
             raise RuntimeError('no running hub; start agent-bridge serve first')
+        if isinstance(client, HubClient):
+            await client.open_pool()
+        try:
+            return await execute(client)
+        finally:
+            if isinstance(client, HubClient):
+                await client.aclose()
+
+    async def execute(client: Any) -> dict[str, Any]:
         if args[0] == 'ask':
             from agent_bridge.api import wait_for_result
             async_mode = values.pop('async_mode')
@@ -294,12 +321,16 @@ def hub_command(args: list[str]) -> None:
                 if dispatched.get('task_id'):
                     print(f"Interrupted; task continues: {dispatched['task_id']}", file=sys.stderr)
                 raise
+            if dispatched.get('persisted') is False:
+                print('Warning: dispatch was not persisted. Do not automatically redispatch.', file=sys.stderr)
             if not dispatched['ok'] or async_mode:
                 return dispatched
             task_id = dispatched['task_id']
             print(f'Task started: {task_id}', file=sys.stderr)
             try:
-                return await wait_for_result(client, task_id, timeout)
+                from agent_bridge.export import collect_result
+                first = await wait_for_result(client, task_id, timeout)
+                return await collect_result(client, task_id, first)
             except asyncio.CancelledError:
                 print(f'Interrupted; task continues: {task_id}. Fetch with agent-bridge call get_result --task-id {task_id}', file=sys.stderr)
                 raise
@@ -312,13 +343,13 @@ def hub_command(args: list[str]) -> None:
     finally:
         if ephemeral_secret_name:
             secret_store.delete_callback_secret(ephemeral_secret_name, ephemeral=True)
-    if args[0] == 'ask' and result.get('ok'):
-        if result.get('status') not in {'completed', 'failed', 'cancelled'}:
-            print(json.dumps(result, ensure_ascii=False))
-        else:
-            print(result.get('result_text', ''))
-    else:
-        print(json.dumps(result, ensure_ascii=False))
+    if args[0] == 'ask':
+        from agent_bridge.export import emit_result
+        code = emit_result(result, asynchronous, as_json, output)
+        if code and (strict or code == 1 or output):
+            raise SystemExit(code)
+        return
+    print(json.dumps(result, ensure_ascii=False))
     if not result.get('ok'):
         raise SystemExit(1)
 
@@ -335,6 +366,40 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     command = args[0]
+    if command in {'wait', 'wait-any'}:
+        from agent_bridge.observe import command as observe_command
+
+        observe_command(args)
+        return
+    if command == 'doctor':
+        import asyncio
+
+        from agent_bridge.config import load_config
+        from agent_bridge.hub_client import backend_mode, diagnose
+        from agent_bridge.probes import fast_probe
+
+        parser = argparse.ArgumentParser(prog='agent-bridge doctor')
+        parser.add_argument('--backend', choices=['auto', 'local', 'require-hub'], default=backend_mode())
+        mode = parser.parse_args(args[1:]).backend
+        client, reason = asyncio.run(diagnose()) if mode != 'local' else (None, 'local_requested')
+        ok = client is not None or mode != 'require-hub'
+        config_error = None
+        try:
+            agents = {name: fast_probe(cfg)['available'] for name, cfg in load_config().agents.items()}
+        except (ValueError, OSError, RuntimeError) as exc:
+            config_error = type(exc).__name__
+            agents = {}
+            ok = False
+        print(json.dumps(dict(ok=ok, mode=mode, discovery=reason, mcp_backend='unknown',
+                              version=package_version(), install=detect_install(),
+                              configuration='bundled+overlay' if (bridge_home() / 'agents.toml').is_file() else 'bundled',
+                              config_error=config_error, commands_found=agents, auth_verified=False,
+                              hub_protocol=client.protocol if client else None,
+                              selected='hub' if client else 'local' if ok else None,
+                              hint='Check backend_status on the active MCP connection. Reconnect to change backend.')))
+        if not ok:
+            raise SystemExit(1)
+        return
     if command == 'ui':
         import asyncio
         import webbrowser

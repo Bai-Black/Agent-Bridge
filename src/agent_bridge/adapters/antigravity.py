@@ -396,7 +396,9 @@ class AgyAdapter(Adapter):
                 elif step_type in {"tool"} or event in {"tool", "tool_call"}:
                     event_type = "tool_call"
                     collect_tool_paths(obj, files)
-                elif step_type == "checkpoint" or event in {"thought", "reasoning"}:
+                elif step_type == "checkpoint":
+                    event_type = "checkpoint"
+                elif event in {"thought", "reasoning"}:
                     event_type = "thought_chunk"
                 append_event(
                     session.session_id,

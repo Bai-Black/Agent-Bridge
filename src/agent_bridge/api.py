@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
+from agent_bridge import review
 from agent_bridge.models import DEFAULT_WAIT_SEC
+from agent_bridge.reader import View, usage_summary
 from agent_bridge.registry import RESULT_PAGE_MAX_CHARS, Registry
 from agent_bridge.worker_env import caller_session_context
 
@@ -12,18 +15,21 @@ def _error(exc: Exception) -> dict[str, Any]:
     return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "error_type": type(exc).__name__}
 
 
-async def wait_for_result(service: Any, task_id: str, timeout_sec: float | None = None, progress: Any = None) -> dict[str, Any]:
+async def wait_for_result(service: Any, task_id: str, timeout_sec: float | None = None, progress: Any = None, view: View = "standard") -> dict[str, Any]:
     if timeout_sec is not None and timeout_sec < 0:
         raise ValueError('timeout_sec must be non-negative')
     loop = asyncio.get_running_loop()
     started = loop.time()
     while True:
         remaining = None if timeout_sec is None else max(0, timeout_sec - (loop.time() - started))
-        result = await service.wait_task(task_id=task_id, timeout_sec=15 if remaining is None else min(15, remaining))
+        result = await service.wait_task(task_id=task_id, timeout_sec=15 if remaining is None else min(15, remaining),
+                                         view="compact")
         if not result['ok']:
             return result
-        if result['status'] in {'completed', 'failed', 'cancelled'} or remaining == 0:
-            return await service.get_result(task_id=task_id)
+        if result['status'] in {'completed', 'failed', 'cancelled'} and not result.get('finalizing'):
+            return result if view == "compact" else await service.get_result(task_id=task_id, view=view)
+        if timeout_sec is not None and loop.time() - started >= timeout_sec:
+            return {**result, 'task_id': task_id, 'timed_out': True}
         if progress:
             await progress(loop.time() - started, task_id)
 
@@ -38,18 +44,32 @@ class BridgeService:
         dispatched = await self.dispatch_task(agent=agent, message=message, cwd=cwd, **kwargs)
         if not dispatched['ok']:
             return dispatched
-        return await wait_for_result(self, dispatched['task_id'], timeout_sec)
+        return await wait_for_result(self, dispatched['task_id'], timeout_sec, view=kwargs.get("response_view", "standard"))
 
-    async def list_agents(self) -> dict[str, Any]:
+    async def invalidate_quota(self, agent: str) -> dict[str, Any]:
+        try:
+            self.registry.config.get(agent)
+            if not self.registry.dispatch_enabled or any(t.agent == agent and t.status not in
+                    {"completed", "cancelled", "failed"} for t in self.registry.tasks.values()):
+                raise PermissionError("requires an idle agent on an administrator instance")
+            self.registry._quota_cache.forget(agent)
+            return {"ok": True}
+        except Exception as exc:
+            return _error(exc)
+
+    async def list_agents(self, probe: str = "full", quota: str | None = None, agent: str | None = None) -> dict[str, Any]:
         """List configured workers, the reconstructed host/proxy environment, and the coordinator policy (mode, instructions, runtime_context, dispatch_enabled). Call this first. Each agents[] row also carries quota: status ok | exhausted | unknown, windows[] with remaining_percent / resets_at / resets_in_sec, optional balance when reported by the provider, cached / stale flags, and detail. unknown means the quota could not be read (unsupported CLI, API-key login, timeout) — not that it is empty. Custom API/auth endpoints are unsupported; cached readings expire at window reset. Quota never affects available; treat it as information, routing still follows coordinator.instructions. Claude status covers shared 5h/weekly limits only: before dispatch, check the requested model's weekly:opus or weekly:sonnet remaining_percent even if status is ok. Zero means that model is exhausted; report its reset time or use an alternative allowed by coordinator.instructions. Missing or null readings mean unknown; model-specific windows alone cannot establish shared status. If dispatch_enabled is false, this is a nested worker-inherited instance — do not dispatch or set_preferences."""
         try:
             registry = self.registry
-            agents = await registry.list_agents()
+            agents = await registry.list_agents(probe, quota, agent)
             return {
                 "ok": True,
                 "backend": "local",
+                "protocol_version": 2,
+                "capabilities": ["compact", "lookup_request", "wait_any", "get_changes", "review/v1",
+                                 "context_refs", "require_resume", "fast_probe", "callback_view"],
                 "agents": agents,
-                "env": await registry.env_status(),
+                "env": await registry.env_status() if probe == "full" else {"verified": False},
                 "coordinator": registry.coordinator_status(),
             }
         except Exception as exc:
@@ -64,6 +84,12 @@ class BridgeService:
         try:
             result = self.registry.set_preferences(mode=mode, instructions=instructions)
             return {"ok": True, **result}
+        except Exception as exc:
+            return _error(exc)
+
+    async def lookup_request(self, request_id: str) -> dict[str, Any]:
+        try:
+            return {"ok": True, **await self.registry.lookup_request(request_id)}
         except Exception as exc:
             return _error(exc)
 
@@ -82,9 +108,12 @@ class BridgeService:
         ref: str | None = None,
         notify_caller: bool = False,
         callback_url: str | None = None,
+        callback_view: str | None = None,
+        result_schema: str | None = None, review_scope: str = "", context_refs: list[dict] | None = None,
+        require_resume: bool = False, response_view: View = "standard",
         callback_secret_name: str | None = None,
     ) -> dict[str, Any]:
-        """Start a worker turn. Local workers require an absolute existing cwd. Cloud workers ignore cwd and accept optional repo/ref overrides; follow-ups keep their repository/ref. Cloud Cursor model is a model ID; Devin model is a mode, or effort maps off/low/medium/high/max to fast/lite/normal/ultra/ultra. Remote results carry provider IDs, URLs and PRs rather than local file changes. Cancelling Devin terminates the remote session permanently. Local model/effort behavior is unchanged. Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false. For retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments; identical retries reuse the task, different arguments are rejected. Bindings are lost on restart and are not shared with other instances. Returns immediately."""
+        """Start a worker turn. Local workers require an absolute existing cwd. Cloud workers ignore cwd and accept optional repo/ref overrides; follow-ups keep their repository/ref. Cloud Cursor model is a model ID; Devin model is a mode, or effort maps off/low/medium/high/max to fast/lite/normal/ultra/ultra. Remote results carry provider IDs, URLs and PRs rather than local file changes. Cancelling Devin terminates the remote session permanently. Local model/effort behavior is unchanged. Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false. For retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments; identical retries reuse the task, different arguments are rejected. Persisted bindings survive restart under the same data directory while retained. Other live instances cannot reuse them. Use lookup_request before retrying. Returns immediately."""
         try:
             result = await self.registry.dispatch_task(
                 agent=agent,
@@ -100,25 +129,57 @@ class BridgeService:
                 ref=ref,
                 notify_caller=notify_caller,
                 caller_session_id=caller_session_context.get(),
-                callback_url=callback_url,
+                callback_url=callback_url, callback_view=callback_view, result_schema=result_schema,
+                review_scope=review_scope, context_refs=context_refs, require_resume=require_resume,
+                response_view=response_view,
                 callback_secret_name=callback_secret_name,
             )
             return {"ok": True, **result}
         except Exception as exc:
             return _error(exc)
 
-    async def wait_task(self, task_id: str, timeout_sec: float = DEFAULT_WAIT_SEC) -> dict[str, Any]:
-        """Wait until a task finishes or timeout_sec elapses (default 180). Timeout is not failure; call wait_task again. Stay under the host MCP tool timeout (Codex tool_timeout_sec, typically 600). Payloads carry silent_for_sec / stall_timeout_sec and files_changed_state (pending, collected, or unavailable)."""
+    async def wait_any(self, task_ids: list[str], after_seq: str | None = None,
+                       events: list[str] | None = None, timeout_sec: float = DEFAULT_WAIT_SEC,
+                       view: View = "compact") -> dict[str, Any]:
         try:
-            result = await self.registry.wait_task(task_id, timeout_sec=timeout_sec)
-            return {"ok": True, **result}
+            data = await self.registry.events.wait(self.registry, task_ids, after_seq, events, timeout_sec, view)
+            return {"ok": True, **data}
         except Exception as exc:
             return _error(exc)
 
-    async def check_task(self, task_id: str) -> dict[str, Any]:
+    async def wait_task(self, task_id: str, timeout_sec: float = DEFAULT_WAIT_SEC, view: View = "standard") -> dict[str, Any]:
+        """Wait until a task finishes or timeout_sec elapses (default 180). Timeout is not failure; call wait_task again. Stay under the host MCP tool timeout (Codex tool_timeout_sec, typically 600). Payloads carry silent_for_sec / stall_timeout_sec and files_changed_state (pending, collected, or unavailable)."""
+        try:
+            result = await self.registry.wait_task(task_id, timeout_sec=timeout_sec, view=view)
+            payload = {"ok": True, **result}
+            metric = "running_payload_bytes" if result["timed_out"] else "terminal_payload_bytes"
+            self.registry.metrics[metric] += len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+            return payload
+        except Exception as exc:
+            return _error(exc)
+
+    async def check_task(self, task_id: str, view: View = "standard") -> dict[str, Any]:
         """Non-blocking status, elapsed time, and recent activity for a task. files_changed_state is pending until the final workspace diff, collected when the list/count are authoritative, or unavailable if collection could not run. files_changed is capped at 200 paths; files_changed_total carries the real count. silent_for_sec is the time since the worker's last output; Bridge fails the task with stop_reason "stalled" once it passes stall_timeout_sec."""
         try:
-            return {"ok": True, **await self.registry.check_task(task_id)}
+            return {"ok": True, **await self.registry.check_task(task_id=task_id, view=view)}
+        except Exception as exc:
+            return _error(exc)
+
+    async def get_review(self, task_id: str, finding_id: str | None = None, severity: str | None = None,
+                         path: str | None = None, cursor: int = 0, limit: int = 10,
+                         markdown: bool = False) -> dict[str, Any]:
+        try:
+            with self.registry.reading(task_id) as task:
+                data = await asyncio.to_thread(review.read, self.registry.home, task, finding_id,
+                                               severity, path, cursor, limit, markdown)
+            return {"ok": True, **data}
+        except Exception as exc:
+            return _error(exc)
+
+    async def get_changes(self, task_id: str, cursor: int = 0, limit: int = 50, category: str | None = None,
+                          source: str | None = None, path: str | None = None) -> dict[str, Any]:
+        try:
+            return {"ok": True, **await self.registry.get_changes(task_id, cursor, limit, category, source, path)}
         except Exception as exc:
             return _error(exc)
 
@@ -127,12 +188,14 @@ class BridgeService:
         task_id: str,
         cursor: int = 0,
         max_chars: int = RESULT_PAGE_MAX_CHARS,
+        view: View = "standard", include_metadata: bool = True, include_files: bool | None = None,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Return a page of the complete worker result plus changed files, usage, and requested/observed model. Continue with next_cursor while has_more is true. max_chars is capped at 60000. files_changed_state says whether the list/count were collected; files_changed is capped at 200 paths and files_changed_total carries the real count. For Grok, observed_model is the live sampler; the worker saying it is Grok 4.6 is not. ACP failures may include failure (operation, kind, exit_code, prompt_may_have_been_sent, stderr_summary); error stays a string. Missing evidence or prompt_may_have_been_sent=true must not trigger blind replay; false is not proof of safe retry."""
         try:
             return {
                 "ok": True,
-                **await self.registry.get_result(task_id, cursor=cursor, max_chars=max_chars),
+                **await self.registry.get_result(task_id, cursor=cursor, max_chars=max_chars, view=view, include_metadata=include_metadata, include_files=include_files, max_bytes=max_bytes),
             }
         except Exception as exc:
             return _error(exc)
@@ -142,14 +205,14 @@ class BridgeService:
         session_id: str,
         offset: int = 0,
         limit: int = 50,
-        kinds: str | None = None,
+        kinds: str | None = None, task_id: str | None = None,
     ) -> dict[str, Any]:
         """Paged session transcript. kinds is an optional comma-separated event type list."""
         try:
             kind_list = [item.strip() for item in kinds.split(",") if item.strip()] if kinds else None
             return {
                 "ok": True,
-                **self.registry.get_transcript(session_id, offset=offset, limit=limit, kinds=kind_list),
+                **self.registry.get_transcript(session_id, offset=offset, limit=limit, kinds=kind_list, task_id=task_id),
             }
         except Exception as exc:
             return _error(exc)
@@ -161,14 +224,25 @@ class BridgeService:
         except Exception as exc:
             return _error(exc)
 
-    async def list_sessions(self, active_only: bool = False) -> dict[str, Any]:
+    async def list_sessions(self, active_only: bool = False, view: View = "standard") -> dict[str, Any]:
         """List sessions owned by this Bridge instance and report live siblings."""
         try:
             registry = self.registry
+            rows = registry.list_sessions(active_only=active_only)
+            if view == "compact":
+                fields = {"session_id", "agent", "proc_state", "cwd", "turns", "context_epoch", "resume_status"}
+                return {"ok": True, "sessions": [{k: v for k, v in row.items() if k in fields} for row in rows],
+                        "scope": "current_instance", "other_live_instances": await registry._sibling_count()}
+            if view == "full":
+                for row in rows:
+                    row["usage_summary"] = usage_summary([t for t in registry.tasks.values()
+                                                          if t.session_id == row["session_id"]])
+            if view not in {"standard", "full"}:
+                raise ValueError("invalid view")
             return {
                 "ok": True,
                 **(await registry.session_scope()),
-                "sessions": registry.list_sessions(active_only=active_only),
+                "sessions": rows,
             }
         except Exception as exc:
             return _error(exc)

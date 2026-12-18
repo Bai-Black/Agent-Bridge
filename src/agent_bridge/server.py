@@ -7,13 +7,15 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import ToolAnnotations
+from pydantic.json_schema import SkipJsonSchema
 
 from agent_bridge.api import BridgeService, wait_for_result
 from agent_bridge.api import _error as _error
-from agent_bridge.hub_client import HubClient, discover
+from agent_bridge.hub_client import HubClient, backend_mode, discover
 from agent_bridge.logging_setup import setup_logging
 from agent_bridge.models import DEFAULT_WAIT_SEC
 from agent_bridge.paths import ensure_home
+from agent_bridge.reader import View
 from agent_bridge.registry import RESULT_PAGE_MAX_CHARS, Registry
 
 READ_ONLY = ToolAnnotations(
@@ -28,10 +30,17 @@ READ_ONLY = ToolAnnotations(
 async def lifespan(_server: MCPServer[Registry | HubClient]) -> AsyncIterator[Registry | HubClient]:
     home = ensure_home()
     setup_logging(home)
-    client = await discover(home)
+    mode = backend_mode()
+    client = None if mode == 'local' else await discover(home)
+    if client is None and mode == 'require-hub':
+        raise RuntimeError('Hub required but unavailable. Run agent-bridge doctor --backend require-hub')
     if client is not None:
         client.host_manual_mode = os.environ.get('AGENT_BRIDGE_MODE') == 'manual'
-        yield client
+        await client.open_pool()
+        try:
+            yield client
+        finally:
+            await client.aclose()
         return
     registry = Registry.create(home)
     await registry.start()
@@ -100,9 +109,21 @@ def _registry(ctx: Context) -> Registry:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def list_agents(ctx: Context) -> dict[str, Any]:
-    """List configured workers, the reconstructed host/proxy environment, and the coordinator policy (mode, instructions, runtime_context, dispatch_enabled). Call this first. Each agents[] row also carries quota: status ok | exhausted | unknown, windows[] with remaining_percent / resets_at / resets_in_sec, optional balance when reported by the provider, cached / stale flags, and detail. unknown means the quota could not be read (unsupported CLI, API-key login, timeout) — not that it is empty. Custom API/auth endpoints are unsupported; cached readings expire at window reset. Quota never affects available; treat it as information, routing still follows coordinator.instructions. Claude status covers shared 5h/weekly limits only: before dispatch, check the requested model's weekly:opus or weekly:sonnet remaining_percent even if status is ok. Zero means that model is exhausted; report its reset time or use an alternative allowed by coordinator.instructions. Missing or null readings mean unknown; model-specific windows alone cannot establish shared status. If dispatch_enabled is false, this is a nested worker-inherited instance — do not dispatch or set_preferences."""
-    return await _service(ctx).list_agents()
+async def backend_status(ctx: Context) -> dict[str, Any]:
+    """Show the actual MCP connection backend. Reconnect to pick up a newly started Hub."""
+    return {"ok": True, "backend": "hub" if isinstance(_service(ctx), HubClient) else "local"}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def lookup_request(ctx: Context, request_id: str) -> dict[str, Any]:
+    """Recover a retained dispatch receipt by UUID without starting work."""
+    return await _service(ctx).lookup_request(request_id=request_id)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_agents(ctx: Context, probe: str = "full", quota: str | None = None, agent: str | None = None) -> dict[str, Any]:
+    """Use probe=fast for command-only discovery, full for deep checks. Filter by agent and set quota=skip, cached or refresh. List configured workers, the reconstructed host/proxy environment, and the coordinator policy (mode, instructions, runtime_context, dispatch_enabled). Call this first. Each agents[] row also carries quota: status ok | exhausted | unknown, windows[] with remaining_percent / resets_at / resets_in_sec, optional balance when reported by the provider, cached / stale flags, and detail. unknown means the quota could not be read (unsupported CLI, API-key login, timeout) — not that it is empty. Custom API/auth endpoints are unsupported; cached readings expire at window reset. Quota never affects available; treat it as information, routing still follows coordinator.instructions. Claude status covers shared 5h/weekly limits only: before dispatch, check the requested model's weekly:opus or weekly:sonnet remaining_percent even if status is ok. Zero means that model is exhausted; report its reset time or use an alternative allowed by coordinator.instructions. Missing or null readings mean unknown; model-specific windows alone cannot establish shared status. If dispatch_enabled is false, this is a nested worker-inherited instance — do not dispatch or set_preferences."""
+    return await _service(ctx).list_agents(probe=probe, quota=quota, agent=agent)
 
 
 @mcp.tool()
@@ -131,19 +152,37 @@ async def dispatch_task(
     ref: str | None = None,
     notify_caller: bool = False,
     callback_url: str | None = None,
+    callback_view: str | None = None,
+    result_schema: str | None = None, review_scope: str = "", context_refs: list[dict] | None = None,
+    require_resume: bool = False, response_view: View = "standard",
     callback_secret_name: str | None = None,
-    callback_secret: str | None = None,
+    callback_secret: SkipJsonSchema[str | None] = None,
 ) -> dict[str, Any]:
-    """Start a worker turn. Local workers require an absolute existing cwd. Cloud workers ignore cwd and accept optional repo/ref overrides; follow-ups keep their repository/ref. Cloud Cursor model is a model ID; Devin model is a mode, or effort maps off/low/medium/high/max to fast/lite/normal/ultra/ultra. Remote results carry provider IDs, URLs and PRs rather than local file changes. Cancelling Devin terminates the remote session permanently. Local model/effort behavior is unchanged. Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false. For retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments; identical retries reuse the task, different arguments are rejected. Bindings are lost on restart and are not shared with other instances. Returns immediately."""
+    """Start a worker turn. Local workers require an absolute existing cwd. Cloud workers ignore cwd and accept optional repo/ref overrides; follow-ups keep their repository/ref. Cloud Cursor model is a model ID; Devin model is a mode, or effort maps off/low/medium/high/max to fast/lite/normal/ultra/ultra. Remote results carry provider IDs, URLs and PRs rather than local file changes. Cancelling Devin terminates the remote session permanently. Local model/effort behavior is unchanged. Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false. For retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments; identical retries reuse the task, different arguments are rejected. Persisted bindings survive restart under the same data directory while retained. Other live instances cannot reuse them. Use lookup_request before retrying. Returns immediately."""
     if callback_secret is not None:
         return _error(ValueError('raw callback_secret is not accepted; use callback_secret_name from the keyring'))
-    return await _service(ctx).dispatch_task(agent=agent, message=message, cwd=cwd, session_id=session_id, model=model, effort=effort, title=title, user_requested=user_requested, request_id=request_id, repo=repo, ref=ref, notify_caller=notify_caller, callback_url=callback_url, callback_secret_name=callback_secret_name)
+    return await _service(ctx).dispatch_task(
+        agent=agent, message=message, cwd=cwd, session_id=session_id, model=model, effort=effort,
+        title=title, user_requested=user_requested, request_id=request_id, repo=repo, ref=ref,
+        notify_caller=notify_caller, callback_url=callback_url, callback_view=callback_view,
+        result_schema=result_schema, review_scope=review_scope, context_refs=context_refs,
+        require_resume=require_resume, response_view=response_view, callback_secret_name=callback_secret_name,
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def wait_task(ctx: Context, task_id: str, timeout_sec: float = DEFAULT_WAIT_SEC) -> dict[str, Any]:
+async def wait_any(ctx: Context, task_ids: list[str], after_seq: str | None = None,
+                   events: list[str] | None = None, timeout_sec: float = DEFAULT_WAIT_SEC,
+                   view: View = "compact") -> dict[str, Any]:
+    """Observe owned tasks. Pass after_seq back unchanged for the same IDs and filters. On resync replace snapshots."""
+    return await _service(ctx).wait_any(task_ids=task_ids, after_seq=after_seq, events=events,
+                                        timeout_sec=timeout_sec, view=view)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def wait_task(ctx: Context, task_id: str, timeout_sec: float = DEFAULT_WAIT_SEC, view: View = "standard") -> dict[str, Any]:
     """Wait until a task finishes or timeout_sec elapses (default 180). Timeout is not failure; call wait_task again. Stay under the host MCP tool timeout (Codex tool_timeout_sec, typically 600). Payloads carry silent_for_sec / stall_timeout_sec and files_changed_state (pending, collected, or unavailable)."""
-    return await _service(ctx).wait_task(task_id=task_id, timeout_sec=timeout_sec)
+    return await _service(ctx).wait_task(task_id=task_id, timeout_sec=timeout_sec, view=view)
 
 
 @mcp.tool()
@@ -151,28 +190,40 @@ async def invoke_agent(
     ctx: Context, agent: str, message: str, cwd: str | None = None,
     session_id: str | None = None, model: str | None = None, effort: str | None = None,
     repo: str | None = None, ref: str | None = None, user_requested: bool = False,
-    timeout_sec: float | None = None,
+    timeout_sec: float | None = None, request_id: str | None = None,
+    result_schema: str | None = None, review_scope: str = "", context_refs: list[dict] | None = None,
+    require_resume: bool = False, response_view: View = "standard",
 ) -> dict[str, Any]:
     """Call a worker and wait for its terminal result, with periodic MCP progress. No default wait cap. Some clients impose absolute tool deadlines: use dispatch_task with async notification instead. A timeout returns the running task ID; it does not cancel work."""
     if timeout_sec is not None and timeout_sec < 0:
         return _error(ValueError('timeout_sec must be non-negative'))
     service = _service(ctx)
     result = await service.dispatch_task(agent=agent, message=message, cwd=cwd,
-        session_id=session_id, model=model, effort=effort, repo=repo, ref=ref, user_requested=user_requested)
+        session_id=session_id, model=model, effort=effort, repo=repo, ref=ref, user_requested=user_requested, request_id=request_id, result_schema=result_schema, review_scope=review_scope,
+        context_refs=context_refs, require_resume=require_resume, response_view=response_view)
     if not result['ok']:
         return result
 
     async def progress(elapsed: float, task_id: str) -> None:
-        await ctx.report_progress(progress=elapsed, message=f'Waiting for {task_id}')
+        remaining = "" if timeout_sec is None else f" ({max(0, timeout_sec - elapsed):.1f}s remaining)"
+        await ctx.report_progress(progress=elapsed, message=f'Waiting for {task_id}{remaining}')
 
     await progress(0, result['task_id'])
-    return await wait_for_result(service, result['task_id'], timeout_sec, progress)
+    return await wait_for_result(service, result['task_id'], timeout_sec, progress, response_view)
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def check_task(ctx: Context, task_id: str) -> dict[str, Any]:
+async def check_task(ctx: Context, task_id: str, view: View = "standard") -> dict[str, Any]:
     """Non-blocking status, elapsed time, and recent activity for a task. files_changed_state is pending until the final workspace diff, collected when the list/count are authoritative, or unavailable if collection could not run. files_changed is capped at 200 paths; files_changed_total carries the real count. silent_for_sec is the time since the worker's last output; Bridge fails the task with stop_reason "stalled" once it passes stall_timeout_sec."""
-    return await _service(ctx).check_task(task_id=task_id)
+    return await _service(ctx).check_task(task_id=task_id, view=view)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_changes(ctx: Context, task_id: str, cursor: int = 0, limit: int = 50, category: str | None = None,
+                      source: str | None = None, path: str | None = None) -> dict[str, Any]:
+    """Page observed changes. Filter by category, path substring or source (worker_reported, workspace_observed, both)."""
+    return await _service(ctx).get_changes(task_id=task_id, cursor=cursor, limit=limit, category=category,
+                                          source=source, path=path)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -181,9 +232,20 @@ async def get_result(
     task_id: str,
     cursor: int = 0,
     max_chars: int = RESULT_PAGE_MAX_CHARS,
+    view: View = "standard", include_metadata: bool = True, include_files: bool | None = None,
+    max_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Return a page of the complete worker result plus changed files, usage, and requested/observed model. Continue with next_cursor while has_more is true. max_chars is capped at 60000. files_changed_state says whether the list/count were collected; files_changed is capped at 200 paths and files_changed_total carries the real count. For Grok, observed_model is the live sampler; the worker saying it is Grok 4.6 is not. ACP failures may include failure (operation, kind, exit_code, prompt_may_have_been_sent, stderr_summary); error stays a string. Missing evidence or prompt_may_have_been_sent=true must not trigger blind replay; false is not proof of safe retry."""
-    return await _service(ctx).get_result(task_id=task_id, cursor=cursor, max_chars=max_chars)
+    return await _service(ctx).get_result(task_id=task_id, cursor=cursor, max_chars=max_chars, view=view, include_metadata=include_metadata, include_files=include_files, max_bytes=max_bytes)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_review(ctx: Context, task_id: str, finding_id: str | None = None, severity: str | None = None,
+                     path: str | None = None, cursor: int = 0, limit: int = 10,
+                     markdown: bool = False) -> dict[str, Any]:
+    """Read a validated review/v1 report. Verification remains pending until checked independently."""
+    return await _service(ctx).get_review(task_id=task_id, finding_id=finding_id, severity=severity,
+                                         path=path, cursor=cursor, limit=limit, markdown=markdown)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -192,10 +254,10 @@ async def get_transcript(
     session_id: str,
     offset: int = 0,
     limit: int = 50,
-    kinds: str | None = None,
+    kinds: str | None = None, task_id: str | None = None,
 ) -> dict[str, Any]:
     """Paged session transcript. kinds is an optional comma-separated event type list."""
-    return await _service(ctx).get_transcript(session_id=session_id, offset=offset, limit=limit, kinds=kinds)
+    return await _service(ctx).get_transcript(session_id=session_id, offset=offset, limit=limit, kinds=kinds, task_id=task_id)
 
 
 @mcp.tool()
@@ -205,9 +267,9 @@ async def cancel_task(ctx: Context, task_id: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def list_sessions(ctx: Context, active_only: bool = False) -> dict[str, Any]:
+async def list_sessions(ctx: Context, active_only: bool = False, view: View = "standard") -> dict[str, Any]:
     """List sessions owned by this Bridge instance and report live siblings."""
-    return await _service(ctx).list_sessions(active_only=active_only)
+    return await _service(ctx).list_sessions(active_only=active_only, view=view)
 
 
 @mcp.tool()

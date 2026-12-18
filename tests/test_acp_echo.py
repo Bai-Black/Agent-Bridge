@@ -269,6 +269,13 @@ async def test_acp_load_failure_surfaces_session_recreated(bridge_home, tmp_path
 
         types = {event["type"] for event in read_events(session.session_id, bridge_home)}
         assert "session_recreated" in types
+        assert second.resume_status == "recreated"
+        await adapter.shutdown(session)
+        strict = second.model_copy(update={"task_id": "task_strict", "message": "never send", "require_resume": True})
+        with pytest.raises(RuntimeError, match="prompt not sent"):
+            await adapter.run_turn(session, strict)
+        assert strict.resume_status == "recreated"
+        assert not any(e["data"].get("text") == strict.message for e in read_events(session.session_id, bridge_home))
     finally:
         cfg.env.pop("BRIDGE_ECHO_FAILURE", None)
         await adapter.shutdown(session)

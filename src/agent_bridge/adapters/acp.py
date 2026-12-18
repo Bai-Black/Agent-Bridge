@@ -50,7 +50,7 @@ from agent_bridge.processes import (
     record_pid,
     resolve_command,
 )
-from agent_bridge.transcript import append_event
+from agent_bridge.transcript import append_event, turn
 from agent_bridge.worker_env import build_worker_env, denied_by_policy, hub_worker_context
 from agent_bridge.workspace import collect_update_paths
 from agent_bridge.zcode_meta import (
@@ -517,6 +517,7 @@ class _BridgeClient:
         self.session_id = session_id
         self.home = home
         self.permission_policy = permission_policy
+        self.active_turn: Task | None = None
         self.text_parts: list[str] = []
         self.files: set[str] = set()
         self.usage: dict[str, Any] = {}
@@ -607,7 +608,11 @@ class _BridgeClient:
                 summary = _tool_io_summary(dumped.get("rawOutput"))
                 if summary is not None:
                     data["output"] = summary
-        append_event(self.session_id, event_type, data, self.home)
+        token = turn.set(self.active_turn)
+        try:
+            append_event(self.session_id, event_type, data, self.home)
+        finally:
+            turn.reset(token)
 
     async def write_text_file(self, session_id: str, path: str, content: str, **kwargs: Any) -> NoReturn:
         raise RuntimeError("filesystem client methods are disabled")
@@ -1716,14 +1721,27 @@ class AcpAdapter(Adapter):
 
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
         live = self._live.get(session.session_id)
+        previous = session.native_session_id
         if live is not None:
             live.stderr_tail = ""
         try:
             await self.ensure_session(session)
         except Exception as exc:
             raise self._failure(exc, "process_start", session) from None
+        resident = live is self._live[session.session_id]
         live = self._live[session.session_id]
         assert live.conn is not None and live.client is not None
+        if previous and (session.native_session_id != previous or live.pending_warnings):
+            task.resume_status = "recreated"
+        elif previous:
+            task.resume_status = "resident" if resident else "restored"
+        else:
+            task.resume_status = "new" if not session.turns else "recreated"
+        current_task = turn.get()
+        if current_task is not None:
+            current_task.resume_status = task.resume_status
+        if task.require_resume and task.resume_status not in {"resident", "restored"}:
+            raise RuntimeError("resume required but session was recreated, prompt not sent")
         live.client.reset_turn()
         warnings: list[str] = live.pending_warnings
         live.pending_warnings = []
@@ -1734,6 +1752,7 @@ class AcpAdapter(Adapter):
             )
         append_event(session.session_id, "prompt_sent", {"text": task.message}, self.home)
         try:
+            live.client.active_turn = task
             prompt = live.conn.prompt(
                 session_id=session.native_session_id,
                 prompt=[text_block(task.message)],
@@ -1757,6 +1776,7 @@ class AcpAdapter(Adapter):
                 exc, "session/prompt", session, prompt_may_have_been_sent=True,
             ) from None
         finally:
+            live.client.active_turn = None
             live.prompt_task = None
         stop = getattr(response, "stop_reason", None) or "end_turn"
         if hasattr(stop, "value"):

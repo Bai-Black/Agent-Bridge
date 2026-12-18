@@ -79,7 +79,7 @@ REST/MCP dispatch 支持 `notify_caller`、`callback_url` 和可选 `callback_se
 包括 bridge_restarted 失败。交付表示已提交新一轮，不保证模型处理成功；已结束的 caller
 记录失败。check_task/get_result 暴露 caller_delivery 和 callback_delivery。
 
-回调 POST get_result 第一页 JSON（含 ok:true），最多四次，指数退避 1/2/4 秒。
+新回调默认使用 `callback_view=event`。选择 `summary` 获取摘要，选择 `full` 获取 get_result 第一页。已保存的旧订阅仍发第一页。若 has_more 为真，按 next_cursor 继续读取。最多四次，指数退避 1/2/4 秒。
 有 secret 时 X-Agent-Bridge-Signature 为 `sha256=HEX`，HMAC-SHA256 输入为
 `timestamp + "." + task_id + "." + 原始body字节`（前缀 UTF-8）。
 读取 X-Agent-Bridge-Timestamp（Unix 秒）和 X-Agent-Bridge-Task；验证端拒绝超过
@@ -199,3 +199,27 @@ quick tunnel 本身不等于 Access。禁止任何 ingress catch-all 指向管�
 白名单工作目录不是 OS 沙箱：本地 agent 的工具仍拥有宿主用户权限。为防云端提示注入，
 使用专用 OS 账户/容器、最小可信 agent 和独立 worktree，开启本机审批，不接触敏感文件。
 远程禁止 callback URL 防止 SSRF；管理端仅允许公网 HTTPS（或显式启用的回环回调）。
+
+## 协议 v2 操作指南
+
+在仓库中可用 `uv run --no-sync agent-bridge` 替代以下命令的可执行文件名。先运行 `agent-bridge doctor` 查看安装、版本、配置、命令发现和 Hub 状态。诊断不会启动 worker 或查询额度。MCP 已绑定的实例请用 `backend_status` 查看。将 `AGENT_BRIDGE_BACKEND` 设为 `auto`、`local` 或 `require-hub` 后重连 MCP。已有 local 任务需在原连接等待。
+
+```powershell
+agent-bridge doctor --backend require-hub
+agent-bridge call list_agents --probe fast --quota skip
+agent-bridge ask codex "只读检查测试结果" --async --request-id <UUID>
+agent-bridge call lookup_request --request-id <UUID>
+agent-bridge wait <任务号> --compact --timeout 900
+agent-bridge wait-any <任务号1> <任务号2> --compact
+agent-bridge call get_result --task-id <任务号> --include-metadata false --include-files false
+agent-bridge call get_changes --task-id <任务号> --category source
+```
+
+- `list_agents` 返回 `protocol_version` 和 `capabilities`。快速模式只检查命令，认证、云端状态和未查额度保持未知。用 `agent` 指定深入检查的对象，`quota` 可选 `skip`、`cached`、`refresh`。同目录切换账号时，管理员在切换锁内确认没有在途任务，向每个实例执行 `agent-bridge call invalidate_quota --agent NAME`。
+- `ask --strict-exit` 的退出码依次为 0 成功或异步已受理、1 请求或写入失败、2 执行失败、3 已取消、4 观察超时、5 正文不完整、130 中断。兼容模式报告警告。用 `--json` 取结构化信息，`--output FILE` 校验完整后原子写入。退出 0 不代表通过业务审查。
+- 首次派发传 UUID，丢失回执时只读查询 `GET /v1/requests/{request_id}`。持久化失败、记录已回收、其他活实例都可能导致无法恢复，避免盲目重派。设置 `require_resume=true` 可在丢失原生上下文时阻止发送。注意 `resume_status` 与 `context_epoch`，会话累计用量不能逐轮相加。
+- `POST /v1/wait-any` 接受 `task_ids`、`after_seq`、`events`、`timeout_sec`、`view`。事件可选 terminal、warning、checkpoint。游标绑定实例、任务集与筛选条件。收到 `resync_required` 后按快照更新，随后使用新游标。批次清单仅存放在本地 observations 目录。Ctrl-C 只结束观察。观察超时后继续使用同一任务号。
+- 状态查询可传 `view=compact|standard|full`，调用用 `response_view=compact`。分页需核对 revision、next_cursor 和 result_complete。正文可传 max_bytes 限制 UTF-8 字节数。文件清单通过 `GET /v1/tasks/{task_id}/changes` 获取，按 category、source、path 过滤。每个代理配置的 generated_dirs 默认是 run 和 artifacts。快照无法确认写入者或保证只读。
+- 审查派发使用 `result_schema="review/v1"` 和冻结的 `review_scope`。可选 context_refs 数组的每项含 uri（artifact://任务号/result）、version（1）、chars、sha256，分别对应原结果的长度和 revision。通过 `GET /v1/tasks/{task_id}/review` 选择 finding_id、severity、path 和 markdown。schema_invalid 或缺失证据均不得放行。verification 保持 pending，独立校验器负责验收。
+
+回退时保留当前任务号，切回 standard，改用 wait_task 和 get_result。旧 Hub 无法实施新写入约束时会拒绝派发。SQLite 仅供隔离压测，不会改变当前存储。

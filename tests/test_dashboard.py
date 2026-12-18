@@ -141,6 +141,11 @@ async def test_ui_task_flow_and_redacted_audit(dashboard, tmp_path):
     await registry._done[tid].wait()
     data = (await client.get('/ui/data', headers=UI)).json()
     assert data['tasks'][0]['status'] == 'completed'
+    same = (await client.get('/ui/data?since=' + data['version'], headers=UI)).json()
+    assert same['delta'] and not same['tasks'] and not same['removed']
+    registry.tasks[tid].message = 'a' * 300
+    changed = (await client.get('/ui/data?since=' + data['version'], headers=UI)).json()
+    assert changed['tasks'][0]['message'] == 'a' * 110
     assert (await client.get('/v1/tasks/' + tid + '/result', headers=UI)).json()['result_text']
     assert (await client.get('/v1/sessions/' + sid + '/transcript', headers=UI)).json()['events']
     assert (await client.post('/v1/tasks/' + tid + '/cancel', headers=UI, json={})).status_code == 200

@@ -116,3 +116,33 @@ test('API errors remain visible and expired authentication stops refresh', async
   assert.equal(get('notice').className, 'error');
   assert.equal(run('authenticated'), false);
 });
+
+test('completed pages survive refresh and concurrent clicks', async () => {
+  const {run, get} = setup();
+  await run(`authenticated = true; let reads = 0;
+    api = async path => {
+      if (path.includes('/result')) {
+        reads++;
+        const more = path.endsWith('=0');
+        return {status:'completed', result_text:more?'A':'B', has_more:more, next_cursor:more?1:null};
+      }
+      if (path === '/ui/data') return snapshot;
+      return {sessions:[], events:[]};
+    };
+    openTask({task_id:'t', session_id:'s'})`);
+  await run('Promise.all([loadResult(true),loadResult(true)])');
+  for (let i = 0; i < 3; i++) await run('refresh()');
+  assert.equal(get('result').textContent, 'AB');
+  assert.equal(run('reads'), 2);
+});
+
+test('late detail responses are discarded on switch', async () => {
+  const {run, get} = setup();
+  await run(`let finish;
+    api = async path => path.includes('/old/result') ? new Promise(resolve => {finish=resolve}) :
+      {status:'completed', result_text:'new', events:[]};
+    const pending = openTask({task_id:'old'});
+    openTask({task_id:'new'})`);
+  await run("finish({result_text:'old'}); pending");
+  assert.equal(get('result').textContent, 'new');
+});

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from agent_bridge.registry import Registry
 
 COOKIE = 'agent_bridge_ui'
-COOKIE_TOOLS = frozenset({'list_agents', 'list_sessions', 'check_task', 'get_result', 'get_transcript',
+COOKIE_TOOLS = frozenset({'lookup_request', 'list_agents', 'list_sessions', 'check_task', 'get_result', 'get_transcript',
     'dispatch_task', 'invoke', 'cancel_task', 'list_approvals', 'approve_approval', 'deny_approval', 'dashboard_data'})
 HEADERS = {
     'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
@@ -43,6 +43,7 @@ class Dashboard:
         self.registry = registry
         self.origin = url.rstrip('/')
         self.enabled = loopback(urlsplit(url).hostname)
+        self.versions: dict[str, dict[str, str]] = {}
         self.codes: dict[str, float] = {}
         self.sessions: dict[str, float] = {}
 
@@ -128,10 +129,25 @@ class Dashboard:
                             entries.append(json.loads(line))
                         except ValueError:
                             continue
-            return JSONResponse(redact({'ok': True,
-                'tasks': [task.model_dump(mode='json', include={'task_id', 'session_id', 'agent', 'status',
-                    'message', 'created_at', 'caller_delivery', 'callback_delivery'})
-                    for task in sorted(self.registry.tasks.values(), key=lambda t: t.created_at, reverse=True)][:500],
+            rows = []
+            for task in sorted(self.registry.tasks.values(), key=lambda t: t.created_at, reverse=True)[:500]:
+                row = task.model_dump(mode='json', include={'task_id', 'session_id', 'agent', 'status',
+                    'created_at', 'caller_delivery', 'callback_delivery', 'revision', 'resume_status'})
+                row.update(message=task.message[:110], permanent_cancel=task.remote.get('provider') == 'devin',
+                           attention=bool(task.warnings or task.error or task.files_outside_cwd_total),
+                           evidence_incomplete=task.change_summary.get("coverage") in {"partial", "write_failed"}
+                           or (task.status == "completed" and not task.revision))
+                rows.append(row)
+            previous = self.versions.get(request.query_params.get('since', ''))
+            versions = {r['task_id']: hashlib.sha256(json.dumps(r).encode()).hexdigest() for r in rows}
+            version = hashlib.sha256(json.dumps(versions).encode()).hexdigest()
+            self.versions[version] = versions
+            if len(self.versions) > 32:
+                self.versions.pop(next(iter(self.versions)))
+            if previous is not None:
+                rows = [r for r in rows if previous.get(r['task_id']) != versions[r['task_id']]]
+            return JSONResponse(redact({'ok': True, 'version': version, 'delta': previous is not None,
+                'removed': sorted(set(previous or {}) - versions.keys()), 'tasks': rows,
                 'remote': {'enabled': remote.enabled, 'public_url': remote.public_url,
                     'agents': remote.remote_callable_agents,
                     'workspaces': workspaces,
