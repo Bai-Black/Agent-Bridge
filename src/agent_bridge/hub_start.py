@@ -9,7 +9,7 @@ from pathlib import Path
 
 from agent_bridge.config import load_config
 from agent_bridge.hub_client import HubClient, backend_mode, diagnose
-from agent_bridge.persist import FileLockTimeout, file_lock
+from agent_bridge.persist import file_lock
 from agent_bridge.worker_env import is_worker_context
 
 _MISSING = {"not_started", "stale_record"}
@@ -33,8 +33,10 @@ async def ensure_hub(home: Path) -> tuple[HubClient | None, str]:
                 return ready, status
         return None, "startup_timeout"
 
+    acquired = False
     try:
         with file_lock(home / "hub-start.lock", timeout_sec=0):
+            acquired = True
             client, reason = await diagnose(home)
             if reason == "unreachable":
                 return await wait_ready()
@@ -49,7 +51,9 @@ async def ensure_hub(home: Path) -> tuple[HubClient | None, str]:
                 start_new_session=os.name != "nt", close_fds=True,
             )
             return await wait_ready()
-    except FileLockTimeout:
-        return await wait_ready()
     except OSError:
+        # On Windows another initializer may lock byte zero before our
+        # initial write finishes. Wait for its Hub just as on lock timeout.
+        if not acquired:
+            return await wait_ready()
         return None, "startup_failed"

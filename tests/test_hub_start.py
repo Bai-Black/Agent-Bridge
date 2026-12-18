@@ -32,3 +32,14 @@ async def test_remote_requires_manual_start(bridge_home):
     bridge_home.mkdir()
     (bridge_home / "agents.toml").write_text("[hub.remote]\nenabled=true\n")
     assert await hub_start.ensure_hub(bridge_home) == (None, "manual_remote_start_required")
+
+
+async def test_concurrent_lock_initialization(bridge_home, monkeypatch):
+    bridge_home.mkdir()
+    ready = Mock(), "connected"
+    monkeypatch.setattr(hub_start, "diagnose", AsyncMock(side_effect=[(None, "not_started"), ready]))
+    monkeypatch.setattr(hub_start, "file_lock", Mock(side_effect=PermissionError()))
+    spawn = Mock()
+    monkeypatch.setattr(hub_start.subprocess, "Popen", spawn)
+    assert await hub_start.ensure_hub(bridge_home) == ready
+    spawn.assert_not_called()
