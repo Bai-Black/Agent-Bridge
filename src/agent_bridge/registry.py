@@ -193,6 +193,8 @@ class Registry:
         self._bg: dict[str, asyncio.Task[None]] = {}
         self._cancel_requested: set[str] = set()
         self._readers: Counter[str] = Counter()
+        self._pinned_sessions: set[str] = set()
+        self._pinned_tasks: set[str] = set()
         self._lock = asyncio.Lock()
         self._last_activity = time.monotonic()
         self._watchdog: asyncio.Task[None] | None = None
@@ -1413,6 +1415,7 @@ class Registry:
             session
             for session in self.sessions.values()
             if session.proc_state in {ProcState.dead, ProcState.idle_unloaded}
+            and session.session_id not in self._pinned_sessions
             and session.session_id not in self._adapters
             and self._busy_task(session.session_id) is None
             and not any(pending(t) and (t.session_id == session.session_id or t.caller_session_id == session.session_id)
@@ -1444,7 +1447,7 @@ class Registry:
     def _prune_tasks(self) -> None:
         by_session: dict[str, list[Task]] = {}
         for task in self.tasks.values():
-            if task.status in TERMINAL_STATUSES:
+            if task.status in TERMINAL_STATUSES and task.task_id not in self._pinned_tasks:
                 by_session.setdefault(task.session_id, []).append(task)
         for terminal in by_session.values():
             if len(terminal) <= TASK_KEEP_PER_SESSION:
@@ -1452,7 +1455,7 @@ class Registry:
             terminal.sort(key=lambda item: item.created_at)
             for old in terminal[: len(terminal) - TASK_KEEP_PER_SESSION]:
                 self._drop_task(old.task_id)
-        terminal_all = [task for task in self.tasks.values() if task.status in TERMINAL_STATUSES]
+        terminal_all = [t for t in self.tasks.values() if t.status in TERMINAL_STATUSES and t.task_id not in self._pinned_tasks]
         if len(terminal_all) <= TASK_KEEP_TOTAL:
             return
         terminal_all.sort(key=lambda item: item.created_at)
@@ -1460,6 +1463,20 @@ class Registry:
             self._drop_task(old.task_id)
 
     def _prune(self) -> None:
+        # Optional migration pins only protect the explicitly listed records.
+        try:
+            pins = read_json_strict(self.home / "history-pins.json", {})
+            if not isinstance(pins, dict) or any(
+                not isinstance(pins.get(key, []), list) or not all(isinstance(v, str) for v in pins.get(key, []))
+                for key in ("sessions", "tasks")
+            ):
+                raise ValueError("invalid pins")
+            self._pinned_sessions = set(pins.get("sessions", []))
+            self._pinned_tasks = set(pins.get("tasks", []))
+            self._pinned_sessions.update(t.session_id for t in self.tasks.values() if t.task_id in self._pinned_tasks)
+        except (OSError, ValueError):
+            log.warning("History pins unavailable, skipping automatic pruning")
+            return
         self._prune_sessions()
         self._prune_tasks()
 

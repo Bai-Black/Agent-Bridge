@@ -32,6 +32,9 @@ async def lifespan(_server: MCPServer[Registry | HubClient]) -> AsyncIterator[Re
     setup_logging(home)
     mode = backend_mode()
     client = None if mode == 'local' else await discover(home)
+    if client is None and mode != "local" and (home / "hub-autostart").is_file():
+        from agent_bridge.hub_start import ensure_hub
+        client, _ = await ensure_hub(home)
     if client is None and mode == 'require-hub':
         raise RuntimeError('Hub required but unavailable. Run agent-bridge doctor --backend require-hub')
     if client is not None:

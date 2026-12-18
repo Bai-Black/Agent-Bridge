@@ -55,6 +55,7 @@ Usage:
   agent-bridge call TOOL [--key value ...]   call a running hub (JSON output)
   agent-bridge wait TASK_ID [--compact] [--timeout SEC]
   agent-bridge wait-any TASK_ID ... [--compact] [--after-seq CURSOR] [--timeout SEC]
+  agent-bridge ensure-hub [--enable-autostart | --disable-autostart]
   agent-bridge doctor [--backend auto|local|require-hub]
   agent-bridge ask AGENT MESSAGE [--cwd DIR] [--repo URL] [--ref REF] [--session-id ID] [--timeout SEC] [--model MODEL] [--effort EFFORT] [--async] [--request-id UUID] [--json] [--output FILE] [--strict-exit] [--require-resume] [--notify-caller] [--callback-view event|summary|full] [--callback-url URL] [--callback-secret]
 
@@ -370,6 +371,31 @@ def main(argv: Sequence[str] | None = None) -> None:
         from agent_bridge.observe import command as observe_command
 
         observe_command(args)
+        return
+    if command == "ensure-hub":
+        import asyncio
+
+        from agent_bridge.hub_start import ensure_hub
+
+        parser = argparse.ArgumentParser(prog="agent-bridge ensure-hub")
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument("--enable-autostart", action="store_true")
+        group.add_argument("--disable-autostart", action="store_true")
+        options = parser.parse_args(args[1:])
+        if is_worker_context() or os.environ.get("AGENT_BRIDGE_HUB_TOKEN", "").startswith("abw_"):
+            parser.error("only a coordinator can manage Hub startup")
+        home = ensure_home()
+        marker = home / "hub-autostart"
+        if options.disable_autostart:
+            marker.unlink(missing_ok=True)
+            print(json.dumps(dict(ok=True, autostart=False)))
+            return
+        client, reason = asyncio.run(ensure_hub(home))
+        if client and options.enable_autostart:
+            atomic_write_text(marker, "enabled\n")
+        print(json.dumps(dict(ok=bool(client), discovery=reason, autostart=marker.is_file())))
+        if not client:
+            raise SystemExit(1)
         return
     if command == 'doctor':
         import asyncio

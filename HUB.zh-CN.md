@@ -1,5 +1,17 @@
 # 中央 Hub
 
+## 按需启动
+
+运行一次 `agent-bridge ensure-hub --enable-autostart`，即可启动或复用本机 Hub。
+以后协调者建立 MCP 连接时会自动启动缺失的 Hub。已有 local 连接请在任务结束后
+重连，通过各自的 `backend_status` 核对。运行 `agent-bridge ensure-hub --disable-autostart`
+可关闭连接时自动启动，运行中的 Hub 会继续服务。显式 local 或 off 设置优先。
+启用远程网关时需手动启动。
+
+迁移前可以在 Bridge 数据目录的 `history-pins.json` 里用 `sessions` 和 `tasks`
+两个 JSON 数组列出要保留的会话 ID 和任务 ID。保留任务会同时保留所属会话。
+移除标记后，下次清理将恢复常规保留策略。
+
 ## 本地仪表盘
 
 启动 Hub 后运行 `agent-bridge ui` 自动打开中文控制台，或用 `ui --no-open`

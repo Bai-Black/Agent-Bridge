@@ -1,5 +1,18 @@
 # Central hub
 
+## Start on demand
+
+Run `agent-bridge ensure-hub --enable-autostart` once to start or reuse the local
+Hub and let future coordinator MCP connections start it when missing. Reconnect
+existing local clients once their tasks finish. Check `backend_status` on each.
+Use `agent-bridge ensure-hub --disable-autostart` to remove the startup preference
+without stopping the running Hub. Explicit local/off settings take precedence.
+Remote gateways require manual startup.
+
+During a migration, `history-pins.json` in the Bridge home can list session IDs
+in `sessions` and task IDs in `tasks` as JSON arrays. Listed tasks protect their
+parent sessions too. Removing pins restores normal retention on the next prune.
+
 ## Local dashboard
 
 Run `agent-bridge ui` after starting the hub; `agent-bridge ui --no-open` prints

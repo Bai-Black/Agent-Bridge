@@ -7,8 +7,16 @@ description: Coordinate local worker agents (Grok Build, Kimi Code, Antigravity,
 
 ## Central hub / 中央 Hub
 
-Start `agent-bridge serve` before coordinators to share one Registry. Existing MCP
-entries automatically proxy to it; `list_agents.backend` reports hub or local.
+Default to the shared local Hub for coordinator work. Check `list_agents.backend`
+first. If local and no explicit local-only preference exists, run
+`agent-bridge ensure-hub` automatically before new work. This starts a missing
+loopback Hub in the background or reuses the existing one. Verify with
+`agent-bridge doctor --backend require-hub` and reconnect MCP if `backend_status`
+still says local. Never replay existing tasks on another backend. Keep pending
+local tasks on their original connection. Report startup failures and respect
+explicit local/off overrides. Nested workers must never start a Hub.
+Use `agent-bridge ensure-hub --enable-autostart` to persist this preference
+when requested. 默认优先使用共享 Hub，缺失时由协调者自动启动，并核验实际连接。
 In hub mode, workers may call peers with `agent-bridge ask AGENT MESSAGE --cwd DIR`
 or `agent-bridge call dispatch_task --agent AGENT --message MESSAGE --cwd DIR`.
 Honor routing preferences and absolute cwd; never dispatch into your own session.

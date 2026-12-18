@@ -2381,3 +2381,13 @@ async def test_silent_turn_still_stalls(bridge_home, tmp_path, monkeypatch):
         assert waited["stop_reason"] == "stalled"
     finally:
         await registry.stop()
+
+def test_migration_pins(bridge_home, tmp_path):
+    registry = Registry.create(bridge_home)
+    stamp = iso(datetime.now(UTC) - timedelta(days=30))
+    for sid in ("protected", "old"):
+        registry.sessions[sid] = _dead_session(sid, str(tmp_path), stamp)
+        registry.tasks[sid] = _completed_task(sid, sid, str(tmp_path), stamp)
+    atomic_write_json(bridge_home / "history-pins.json", {"tasks": ["protected"]})
+    registry._prune()
+    assert set(registry.tasks) == set(registry.sessions) == {"protected"}
