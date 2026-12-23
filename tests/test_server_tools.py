@@ -16,6 +16,7 @@ from agent_bridge.server import INSTRUCTIONS, _error, _registry, list_sessions, 
 def test_tools_registered():
     names = sorted(mcp._tool_manager._tools)
     assert names == [
+        "await_tasks",
         "backend_status",
         "cancel_task",
         "check_task",

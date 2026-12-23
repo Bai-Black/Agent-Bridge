@@ -22,6 +22,7 @@ async def test_start_once(bridge_home, monkeypatch):
     ready = Mock(), "connected"
     monkeypatch.setattr(hub_start, "diagnose", AsyncMock(side_effect=[missing, missing, ready, ready]))
     spawn = Mock()
+    spawn.return_value.poll.return_value = None
     monkeypatch.setattr(hub_start.subprocess, "Popen", spawn)
     for _ in range(2):
         assert await hub_start.ensure_hub(bridge_home) == ready

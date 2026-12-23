@@ -13,7 +13,6 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
-import psutil
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -22,9 +21,10 @@ from starlette.routing import Route
 
 from agent_bridge.api import BridgeService, _error, wait_for_result
 from agent_bridge.dashboard import Dashboard, DashboardHeaders
-from agent_bridge.hub_client import ROUTES
+from agent_bridge.hub_client import ROUTES, live_record
 from agent_bridge.paths import ensure_home
 from agent_bridge.persist import file_lock, read_json
+from agent_bridge.processes import process_create_time
 from agent_bridge.registry import Registry
 from agent_bridge.remote import create_remote_app
 from agent_bridge.secrets import delete, hub_key, remember, set_secret
@@ -75,10 +75,11 @@ def create_app(registry: Registry | None = None, *, url: str = 'http://127.0.0.1
         with file_lock(registry.home / 'hub.lock', timeout_sec=0):
             previous = read_json(path, {})
             pid = previous.get('pid') if isinstance(previous, dict) else None
-            if isinstance(pid, int) and pid > 0 and psutil.pid_exists(pid):
+            if isinstance(pid, int) and pid > 0 and live_record(previous):
                 raise RuntimeError('a hub is already running for this bridge home')
             await registry.start()
-            record = dict(url=url, pid=os.getpid(), started_at=datetime.now(UTC).isoformat())
+            record = dict(url=url, pid=os.getpid(), process_created=process_create_time(os.getpid()),
+                          started_at=datetime.now(UTC).isoformat())
             set_secret(hub_key(registry.home), secret)
             try:
                 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=registry.home, delete=False) as file:

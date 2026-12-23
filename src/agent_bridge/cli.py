@@ -53,6 +53,7 @@ Usage:
   agent-bridge approvals list|approve ID|deny ID
   agent-bridge tunnel [--name NAME] [--public-url HTTPS_ORIGIN]
   agent-bridge call TOOL [--key value ...]   call a running hub (JSON output)
+  agent-bridge wake TASK_ID ... [--all] [--timeout SEC]
   agent-bridge wait TASK_ID [--compact] [--timeout SEC]
   agent-bridge wait-any TASK_ID ... [--compact] [--after-seq CURSOR] [--timeout SEC]
   agent-bridge ensure-hub [--enable-autostart | --disable-autostart]
@@ -367,6 +368,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     command = args[0]
+    if command == "wake":
+        from agent_bridge.wake import command as wake_command
+
+        wake_command(args[1:])
+        return
     if command in {'wait', 'wait-any'}:
         from agent_bridge.observe import command as observe_command
 
@@ -403,6 +409,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         from agent_bridge.config import load_config
         from agent_bridge.hub_client import backend_mode, diagnose
         from agent_bridge.probes import fast_probe
+        from agent_bridge.wake import cli_prefix
 
         parser = argparse.ArgumentParser(prog='agent-bridge doctor')
         parser.add_argument('--backend', choices=['auto', 'local', 'require-hub'], default=backend_mode())
@@ -416,13 +423,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             config_error = type(exc).__name__
             agents = {}
             ok = False
-        print(json.dumps(dict(ok=ok, mode=mode, discovery=reason, mcp_backend='unknown',
+        print(json.dumps(dict(ok=ok, mode=mode, discovery=reason, mcp_backend='unknown', cli_argv=cli_prefix(),
                               version=package_version(), install=detect_install(),
                               configuration='bundled+overlay' if (bridge_home() / 'agents.toml').is_file() else 'bundled',
                               config_error=config_error, commands_found=agents, auth_verified=False,
                               hub_protocol=client.protocol if client else None,
                               selected='hub' if client else 'local' if ok else None,
-                              hint='Check backend_status on the active MCP connection. Reconnect to change backend.')))
+                              hint=('Check backend_status on the active MCP connection. Reconnect to change backend.'
+                                    if client else 'Check local/off overrides and Hub logs. Use cli_argv + ensure-hub for a missing local Hub.'))))
         if not ok:
             raise SystemExit(1)
         return

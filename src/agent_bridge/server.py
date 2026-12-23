@@ -11,7 +11,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from agent_bridge.api import BridgeService, wait_for_result
 from agent_bridge.api import _error as _error
-from agent_bridge.hub_client import HubClient, backend_mode, discover
+from agent_bridge.hub_client import HubClient, backend_mode, diagnose
 from agent_bridge.logging_setup import setup_logging
 from agent_bridge.models import DEFAULT_WAIT_SEC
 from agent_bridge.paths import ensure_home
@@ -31,12 +31,12 @@ async def lifespan(_server: MCPServer[Registry | HubClient]) -> AsyncIterator[Re
     home = ensure_home()
     setup_logging(home)
     mode = backend_mode()
-    client = None if mode == 'local' else await discover(home)
+    client, discovery = (None, "local_requested") if mode == "local" else await diagnose(home)
     if client is None and mode != "local" and (home / "hub-autostart").is_file():
         from agent_bridge.hub_start import ensure_hub
-        client, _ = await ensure_hub(home)
+        client, discovery = await ensure_hub(home)
     if client is None and mode == 'require-hub':
-        raise RuntimeError('Hub required but unavailable. Run agent-bridge doctor --backend require-hub')
+        raise RuntimeError(f'Hub required but unavailable ({discovery}). Run agent-bridge doctor --backend require-hub')
     if client is not None:
         client.host_manual_mode = os.environ.get('AGENT_BRIDGE_MODE') == 'manual'
         await client.open_pool()
@@ -46,6 +46,7 @@ async def lifespan(_server: MCPServer[Registry | HubClient]) -> AsyncIterator[Re
             await client.aclose()
         return
     registry = Registry.create(home)
+    registry.hub_discovery = discovery
     await registry.start()
     try:
         yield registry
@@ -56,6 +57,9 @@ async def lifespan(_server: MCPServer[Registry | HubClient]) -> AsyncIterator[Re
 # Injected into the coordinator's context at the MCP handshake — the one
 # channel that needs no copied rules file and no skill install.
 INSTRUCTIONS = (
+    "Top-level coordinators: dispatch_task then await_tasks once with a finite timeout under the host cap. "
+    "For Hub background completion use prepare_background only with a host job that wakes this conversation. "
+    "Run the returned argv via that job. A plan alone never wakes you. "
     "Use invoke_agent for tool-like calls: it waits until done with progress. Some MCP hosts impose absolute "
     "deadlines; use async dispatch_task with notify_caller (hub workers only), callback_url, or bounded polling then. "
     "Worker ask --async defaults to notifying its caller session when idle; delivery status is on the task.\n"
@@ -69,7 +73,7 @@ INSTRUCTIONS = (
     "Hard rules: workers are reached only through these tools — never drive the "
     "worker CLIs or GUIs directly. dispatch_task.cwd is this conversation's "
     "project folder (absolute), not the Agent Bridge install path. A wait_task "
-    "timeout is not failure; call it again. Verify results with get_result plus "
+    "timeout ends the observation; inspect remaining IDs before extending the deadline. Verify results with get_result plus "
     "your own git diff — do not trust a worker's self-report. An empty Kimi "
     "result with non-empty warnings is a failed turn, not a no-op.\n"
     "Call list_agents first. Read coordinator.mode, coordinator.instructions, "
@@ -114,7 +118,13 @@ def _registry(ctx: Context) -> Registry:
 @mcp.tool(annotations=READ_ONLY)
 async def backend_status(ctx: Context) -> dict[str, Any]:
     """Show the actual MCP connection backend. Reconnect to pick up a newly started Hub."""
-    return {"ok": True, "backend": "hub" if isinstance(_service(ctx), HubClient) else "local"}
+    from agent_bridge.wake import cli_prefix
+
+    service = _service(ctx)
+    hub = isinstance(service, HubClient)
+    return dict(ok=True, backend="hub" if hub else "local", cli_argv=cli_prefix(),
+                discovery=service.registry.hub_discovery if isinstance(service, BridgeService) else "connected",
+                wake="event_wait", background_requires_host_notification=True)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -171,6 +181,22 @@ async def dispatch_task(
         result_schema=result_schema, review_scope=review_scope, context_refs=context_refs,
         require_resume=require_resume, response_view=response_view, callback_secret_name=callback_secret_name,
     )
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def await_tasks(ctx: Context, task_ids: list[str], timeout_sec: float = 30,
+                      wait_all: bool = False, prepare_background: bool = False, harness: str = "generic") -> dict[str, Any]:
+    """Wake on first terminal task, all successes (wait_all), failure, disconnect or deadline.
+    Default waits in this MCP call with no status polling. For a top-level local Hub only,
+    prepare_background returns a command to launch with a host job that notifies this chat.
+    Set harness to antigravity, dsh, claude, codex or generic for job hints. The plan starts nothing. On timeout inspect remaining IDs, never blindly redispatch.
+    """
+    from agent_bridge.wake import background_plan, wait_terminal
+
+    service = _service(ctx)
+    if prepare_background:
+        return background_plan(service, task_ids, timeout_sec, wait_all, harness)
+    return await wait_terminal(service, task_ids, timeout_sec, wait_all, ctx.report_progress)
 
 
 @mcp.tool(annotations=READ_ONLY)

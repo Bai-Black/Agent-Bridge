@@ -12,6 +12,25 @@
 两个 JSON 数组列出要保留的会话 ID 和任务 ID。保留任务会同时保留所属会话。
 移除标记后，下次清理将恢复常规保留策略。
 
+## 顶层协调者唤醒
+
+派发后在原 MCP 连接上调用一次 `await_tasks(task_ids=[...], timeout_sec=30)`。
+local 和 Hub 都通过终态事件返回。默认等待首批结果，`wait_all=true` 等全部成功，
+遇到失败或取消提前返回。等待时限含连接无响应的时间，范围为大于 0 且不超过
+86400 秒，应低于宿主工具上限。超时保留运行中的任务。
+
+若宿主会把后台命令的成功和异常退出都通知原会话，设置 `prepare_background=true`
+和 `harness`（`antigravity`、`dsh`、`claude` 或 `codex`）。宿主需按返回的
+shell 和命令真正启动作业。命令包含绝对路径和截止时间。Antigravity 的建议
+通知时限预留 30 秒，单次后台观察最多 540 秒。没有可靠通知时使用前台 MCP。
+普通独立进程无法让关闭的主对话恢复。
+
+手动观察示例为 `agent-bridge wake TASK_ID --timeout 300`。退出码 0 表示有终态，
+需逐项判断成功与否。4 代表观察超时，1 代表所属实例不可用。读取 `events`
+和 `remaining` 再决定如何处理。输出省略任务正文。PATH 缺少命令时使用
+`backend_status.cli_argv` 绝对路径前缀。启动和发现都会校验进程创建时间，
+并识别系统重启前的旧记录。
+
 ## 本地仪表盘
 
 启动 Hub 后运行 `agent-bridge ui` 自动打开中文控制台，或用 `ui --no-open`
@@ -83,7 +102,7 @@ Worker 中 `ask --async` 默认 notify_caller=true，立即返回 task ID。
 REST/MCP dispatch 支持 `notify_caller`、`callback_url` 和可选 `callback_secret_name`。
 原始 callback_secret 被拒绝；用 `agent-bridge callback-secret set 名称` 隐藏输入，
 `list` / `delete 名称` 管理。`ask --callback-secret` 仅发送临时引用，需要共享安全 keyring。
-没有 Hub worker caller session 的 notify_caller 会明确拒绝；顶层协调器可用回调或轮询。
+没有 Hub worker caller session 的 notify_caller 会明确拒绝；顶层协调器优先用 `await_tasks` 或宿主后台通知。
 
 回推会在 caller 空闲后按 dispatch 顺序作为新一轮消息交付，包含 callee/task/status、
 结果预览、files/PR 与继续获取方式。回推轮不增加调用深度，且其发起的调用不会再触发

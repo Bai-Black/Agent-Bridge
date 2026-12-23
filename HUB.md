@@ -13,6 +13,28 @@ During a migration, `history-pins.json` in the Bridge home can list session IDs
 in `sessions` and task IDs in `tasks` as JSON arrays. Listed tasks protect their
 parent sessions too. Removing pins restores normal retention on the next prune.
 
+## Coordinator wakeup
+
+After dispatch, call `await_tasks(task_ids=[...], timeout_sec=30)` once on the
+owning MCP connection. Both local and Hub use terminal events. `wait_all=true`
+waits for all successes and returns immediately on failure or cancellation.
+The observation deadline includes unresponsive transport and never cancels work.
+Choose a deadline below the host limit. The allowed range is (0, 86400] seconds.
+
+For hosts that send background completion back to the same chat, set
+`prepare_background=true` and `harness` to `antigravity`, `dsh`, `claude` or
+`codex`. Launch the returned command in the indicated shell via the host job
+tool. The plan carries an absolute deadline and an absolute executable path.
+For example, `agent-bridge wake TASK_ID --timeout 300` observes an existing
+Hub task. Exit 0 means inspect terminal statuses, 4 means observation timeout,
+1 means owner unavailable. Read `events` and `remaining` even on partial results.
+The CLI emits no worker text. If job notifications are unavailable keep the
+foreground MCP call open. A detached process cannot resume a closed chat.
+
+`backend_status` exposes the bound backend, discovery reason and `cli_argv`.
+Use this absolute prefix when PATH is incomplete. Discovery and Hub startup
+validate PID creation time and detect legacy records from a previous boot.
+
 ## Local dashboard
 
 Run `agent-bridge ui` after starting the hub; `agent-bridge ui --no-open` prints
@@ -191,7 +213,7 @@ MCP `invoke_agent` waits with periodic progress notifications. Use it when the
 result is needed like a tool result. Some clients impose absolute tool-duration
 limits despite progress: then use `dispatch_task` and async notification, or
 bounded `wait_task` polling. A top-level coordinator without a worker session
-cannot receive automatic follow-up turns; use callbacks or polling instead.
+can use `await_tasks` or a host completion notification.
 
 ```sh
 agent-bridge ask codex 'Review the project' --cwd /absolute/project

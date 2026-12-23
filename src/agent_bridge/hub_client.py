@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,6 +14,7 @@ import psutil
 
 from agent_bridge.api import _error, wait_for_result
 from agent_bridge.paths import bridge_home
+from agent_bridge.processes import process_create_time
 from agent_bridge.secrets import get, hub_key, remember
 
 # tool: (HTTP method, path, path argument)
@@ -128,6 +130,21 @@ class HubClient:
         return forward
 
 
+def live_record(info: dict[str, Any]) -> bool:
+    """Check identity before sending credentials, including pre-upgrade records."""
+    pid = int(info['pid'])
+    if pid <= 0 or not psutil.pid_exists(pid):
+        return False
+    created = process_create_time(pid)
+    if info.get("started_at"):
+        started = datetime.fromisoformat(info["started_at"]).timestamp()
+        if started + 1 < psutil.boot_time() or (created is not None and created > started + 1):
+            return False
+    expected = info.get("process_created")
+    # If access is denied, retain a possible live owner. The Hub lock is authoritative.
+    return expected is None or created is None or abs(float(expected) - created) < 0.01
+
+
 def backend_mode() -> str:
     mode = os.environ.get("AGENT_BRIDGE_BACKEND", "auto").lower()
     if mode not in {"auto", "local", "require-hub"}:
@@ -148,7 +165,7 @@ async def diagnose(home: Path | None = None) -> tuple[HubClient | None, str]:
     try:
         if not url:
             info = json.loads(((home or bridge_home()) / 'hub.json').read_text())
-            if not psutil.pid_exists(int(info['pid'])):
+            if not live_record(info):
                 return None, "stale_record"
             url = info['url']
         parsed = urlsplit(str(url))

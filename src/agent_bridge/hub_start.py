@@ -24,9 +24,11 @@ async def ensure_hub(home: Path) -> tuple[HubClient | None, str]:
     if load_config(home).hub.remote.enabled:
         return None, "manual_remote_start_required"
 
-    async def wait_ready() -> tuple[HubClient | None, str]:
+    async def wait_ready(child: subprocess.Popen[bytes] | None = None) -> tuple[HubClient | None, str]:
         deadline = asyncio.get_running_loop().time() + 10
         while asyncio.get_running_loop().time() < deadline:
+            if child is not None and child.poll() is not None:
+                return None, "startup_exited"
             await asyncio.sleep(0.2)
             ready, status = await diagnose(home)
             if ready or status not in _MISSING | {"unreachable", "timeout"}:
@@ -42,7 +44,7 @@ async def ensure_hub(home: Path) -> tuple[HubClient | None, str]:
                 return await wait_ready()
             if client or reason not in _MISSING:
                 return client, reason
-            await asyncio.to_thread(
+            child = await asyncio.to_thread(
                 subprocess.Popen,
                 [sys.executable, "-I", "-m", "agent_bridge", "serve"],
                 env={**os.environ, "AGENT_BRIDGE_HOME": str(home.resolve())},
@@ -50,7 +52,7 @@ async def ensure_hub(home: Path) -> tuple[HubClient | None, str]:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 start_new_session=os.name != "nt", close_fds=True,
             )
-            return await wait_ready()
+            return await wait_ready(child)
     except OSError:
         # On Windows another initializer may lock byte zero before our
         # initial write finishes. Wait for its Hub just as on lock timeout.

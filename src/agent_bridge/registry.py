@@ -193,6 +193,7 @@ class Registry:
         self._bg: dict[str, asyncio.Task[None]] = {}
         self._cancel_requested: set[str] = set()
         self._readers: Counter[str] = Counter()
+        self.hub_discovery = "not_connected"
         self._pinned_sessions: set[str] = set()
         self._pinned_tasks: set[str] = set()
         self._lock = asyncio.Lock()
